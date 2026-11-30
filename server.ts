@@ -3,7 +3,6 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import https from 'https';
-import dns from 'dns/promises';
 import crypto from 'crypto';
 import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
@@ -57,26 +56,16 @@ import {
   buildWorkersAiRunUrl,
   parseWorkersAiWhisperResult,
   parseWorkersAiWhisperTimedResult,
-  splitWhisperSegmentsIntoUtterances,
   formatTimedSttSegments,
   normalizeRecapTimelineCues,
   buildChronologicalSceneLockGuide,
   computeAudioScriptWindows,
   sliceTimedTranscriptForWindow,
   normalizeDialogueSubtitleCues,
-  tightenCaptionsOnlyCuePauses,
-  snapGeminiCaptionsToSpeechAnchors,
   parseTimedSttTranscriptToCues,
   findUncoveredTranscriptSegments,
   mergeMissingDialogueCues,
   applyBurmeseDialogueExclamationRules,
-  applyBurmeseCaptionsOnlyPunctuation,
-  sanitizeCaptionsOnlyDialogueCues,
-  parseFfmpegSilenceDetectToSpeechIntervals,
-  formatSpeechIntervalsGuide,
-  findForeignScriptLeakedCueIndices,
-  resolveAllowedSubtitleLanguage,
-  resolveAllowedBurmeseFontStyle,
   splitMultiSpeakerDialogueCues,
   buildCinematicTranslateSystemPrompt,
   groupCuesIntoTimedBlocks,
@@ -98,22 +87,14 @@ import {
   computeVisualKeyframePlan,
   parseFfmpegShowinfoPtsTimes,
   parseAndNormalizeVideoSourceUrl,
-  isAllowedPublicVideoStreamUrl,
-  isPrivateOrReservedIp,
   buildSafeFetchedVideoFilename,
   extractRedNoteVideoInfoFromHtml,
-  buildRedNoteCandidatePageUrls,
   normalizeRedNoteCanonicalUrl,
-  selectWatermarkFreeTikTokStreams,
-  extractDouyinAwemeId,
-  normalizeDouyinPlayUrlToNoWatermark,
-  extractDouyinVideoInfoFromHtml,
-  buildTimedBlurEnableExpr,
-  sanitizeTimedTextForAss,
-  resolveAllowedColorShiftPresetId,
-  resolveColorShiftPreset,
   isGeminiApiKeyExplicitlyInvalid,
   classifyGeminiTestConnectionResult,
+  buildEnhancedRecapSystemPrompt,
+  resolveRecapNarrationToneDef,
+  ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES,
   type AdminApiKeyRecord,
   type AntiCopyrightEffects,
   type ApiProviderType,
@@ -121,6 +102,7 @@ import {
   type AspectRatioMode,
   type DeepRecapEditConfig,
   type ScriptStyleId,
+  type RecapNarrationToneId,
   type TargetLanguageCode,
   type VoiceGender,
   type SubtitleCue,
@@ -157,6 +139,8 @@ import {
   normalizeDirectorAnalysisResult,
   type ThumbnailDirectorAnalysis
 } from './src/utils/thumbnailStudio.ts';
+import { createOriginalRecapRouter } from './src/originalRecapAutoFlow/originalRecapRouter.ts';
+import { resolveOriginalRecapVoiceSpec } from './src/originalRecapAutoFlow/promptsAndRules.ts';
 
 const require = createRequire(import.meta.url);
 const WebSocketClient = require('ws');
@@ -1529,16 +1513,7 @@ function writeAssSubtitleFile(
   const hasCues = Boolean(cues && cues.length > 0 && subtitleConfig?.enabled !== false);
   const wmText = activeEdit.watermarkText?.enabled ? (activeEdit.watermarkText.text || '').trim() : '';
   const hasWatermark = wmText.length > 0;
-  const validTimedTexts = Array.isArray(activeEdit.timedTexts)
-    ? activeEdit.timedTexts
-        .map((tt) => ({
-          ...tt,
-          safeText: sanitizeTimedTextForAss(tt?.text)
-        }))
-        .filter((tt) => tt.safeText.length > 0 && Number(tt.endSec) > Number(tt.startSec))
-    : [];
-  const hasTimedTexts = validTimedTexts.length > 0;
-  if (!hasCues && !hasWatermark && !hasTimedTexts) return false;
+  if (!hasCues && !hasWatermark) return false;
 
   const cfg: SubtitleOverlayConfig = subtitleConfig || {
     enabled: true,
@@ -1592,13 +1567,6 @@ function writeAssSubtitleFile(
   const wmOutline = `&H${wmAlphaHex}000000`;
   const wmSizePx = Math.max(16, Math.round((activeEdit.watermarkText?.sizePx || 18) * scaleFactor * 1.15));
 
-  const timedTextSample = validTimedTexts.map((t) => t.safeText).join(' ');
-  const timedTextFontMeta = resolveSubtitleFontMeta(
-    cfg.fontStyle,
-    cfg.subtitleLanguage,
-    timedTextSample || cueSampleText
-  );
-
   const lines: string[] = [
     '[Script Info]',
     'ScriptType: v4.00+',
@@ -1612,7 +1580,6 @@ function writeAssSubtitleFile(
     `Style: BoxBg,Arial,20,&H24000000,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1`,
     `Style: Default,${fontMeta.assFontName},${fontSizePx},${primaryColor},&H000000FF,${outlineColor},${backColor},${fontMeta.assBold},0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},5,${marginSide},${marginSide},12,1`,
     `Style: Watermark,DejaVu Sans,${wmSizePx},${wmPrimary},&H000000FF,${wmOutline},&H64000000,-1,0,0,0,100,100,0,0,1,2,1,5,12,12,12,1`,
-    `Style: TimedText,${timedTextFontMeta.assFontName},36,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2.5,1,5,${marginSide},${marginSide},12,1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
@@ -1698,51 +1665,6 @@ function writeAssSubtitleFile(
       );
       lines.push(
         `Dialogue: 1,0:00:00.00,${msToAssTime(maxDurMs)},Watermark,,0,0,0,,{\\an${assAlign}\\pos(${x},${y})}${safeWmText}`
-      );
-    }
-  }
-
-  if (hasTimedTexts) {
-    const maxDurMs = Math.max(2000, Math.round(totalDurationSec * 1000) + 500);
-    const maxBoxW = Math.max(120, Math.round(vidW * 0.88));
-    for (const tt of validTimedTexts) {
-      const startMs = Math.max(0, Math.min(maxDurMs - 200, Math.round(Number(tt.startSec) * 1000)));
-      const endMs = Math.max(
-        startMs + 200,
-        Math.min(maxDurMs, Math.round(Number(tt.endSec) * 1000))
-      );
-      const startStr = msToAssTime(startMs);
-      const endStr = msToAssTime(endMs);
-      const tx = Math.max(20, Math.min(vidW - 20, Math.round(((tt.x ?? 50) / 100) * vidW)));
-      const ty = Math.max(20, Math.min(vidH - 20, Math.round(((tt.y ?? 24) / 100) * vidH)));
-      const tFontPx = Math.max(16, Math.min(96, Math.round((tt.fontSize || 30) * scaleFactor * 1.05)));
-      const tColorBgr = hexToAssBgr(tt.color, '') || '&HFFFFFF';
-
-      if (tt.bgColor && tt.bgColor.trim().length > 0) {
-        const bgBgr = hexToAssBgr(tt.bgColor, '') || '&H000000';
-        const pangoScale = timedTextFontMeta.pangoAssScale || 0.70;
-        const pangoPx = Math.max(12, Math.round(tFontPx * pangoScale));
-        const measured = measureCueBoxesWithPango(
-          [tt.safeText.replace(/\\N/g, '\n')],
-          pangoPx,
-          maxBoxW,
-          timedTextFontMeta.pangoFontDesc
-        )[0];
-        if (measured) {
-          const padX = Math.max(16, Math.round(tFontPx * 0.45));
-          const padY = Math.max(8, Math.round(tFontPx * 0.22));
-          const boxW = Math.min(Math.round(vidW * 0.94), measured.w + padX * 2);
-          const boxH = Math.max(Math.round(tFontPx * 1.15), measured.h + padY * 2);
-          const radius = Math.min(Math.floor(boxH / 2), Math.max(8, Math.round(tFontPx * 0.25)));
-          const pillPath = buildAssRoundedBoxPath(boxW, boxH, radius);
-          lines.push(
-            `Dialogue: 2,${startStr},${endStr},BoxBg,,0,0,0,,{\\an5\\pos(${tx},${ty})\\1c${bgBgr}&\\1a&H33&\\p1}${pillPath}{\\p0}`
-          );
-        }
-      }
-
-      lines.push(
-        `Dialogue: 3,${startStr},${endStr},TimedText,,0,0,0,,{\\an5\\pos(${tx},${ty})\\fs${tFontPx}\\1c${tColorBgr}&\\q0}${tt.safeText}`
       );
     }
   }
@@ -1836,7 +1758,7 @@ function buildVideoBurnFilterGraph(
   if (effects?.colorShift || effects?.grain) {
     const fxParts: string[] = [];
     if (effects?.colorShift) {
-      fxParts.push(resolveColorShiftPreset(effects?.colorShiftPreset).ffmpegFilter);
+      fxParts.push('hue=h=18:s=1.25,eq=contrast=1.06:brightness=0.015');
     }
     if (effects?.grain) {
       fxParts.push('noise=alls=5:allf=t');
@@ -1911,46 +1833,6 @@ function buildVideoBurnFilterGraph(
       `${cropInLbl}crop=${bw}:${bh}:${bx}:${by},boxblur=${lumaRadius}:2:${chromaRadius}:1${blurredLbl}`
     );
     filterSteps.push(`${baseLbl}${blurredLbl}overlay=${bx}:${by}:shortest=1${outLbl}`);
-    currentLabel = outLbl;
-  }
-
-  // Timed Blur Overlays (only active during startSec..endSec via FFmpeg enable='between(t,start,end)')
-  const validTimedBlurs = Array.isArray(editConfig?.timedBlurs)
-    ? editConfig!.timedBlurs!.filter(
-        (tb) => tb && tb.width > 1 && tb.height > 1 && Number(tb.endSec) > Number(tb.startSec)
-      )
-    : [];
-
-  for (let i = 0; i < validTimedBlurs.length; i++) {
-    const tb = validTimedBlurs[i];
-    let bx = Math.max(0, Math.min(vidW - 16, Math.round(((tb.x || 0) / 100) * vidW)));
-    let by = Math.max(0, Math.min(vidH - 16, Math.round(((tb.y || 0) / 100) * vidH)));
-    let bw = Math.max(16, Math.min(vidW - bx, Math.round(((tb.width || 20) / 100) * vidW)));
-    let bh = Math.max(16, Math.min(vidH - by, Math.round(((tb.height || 10) / 100) * vidH)));
-    bx = bx - (bx % 2);
-    by = by - (by % 2);
-    bw = Math.max(16, bw - (bw % 2));
-    bh = Math.max(16, bh - (bh % 2));
-    if (bx + bw > vidW) bw = Math.max(16, vidW - bx - ((vidW - bx) % 2));
-    if (by + bh > vidH) bh = Math.max(16, vidH - by - ((vidH - by) % 2));
-
-    const maxRadius = Math.max(2, Math.min(22, Math.floor(Math.min(bw, bh) / 4) - 1));
-    const lumaRadius = Math.max(2, Math.min(maxRadius, Math.round((tb.blurStrength ?? 24) / 1.5)));
-    const chromaRadius = Math.max(1, Math.min(Math.floor(maxRadius / 2), lumaRadius));
-    const enableExpr = buildTimedBlurEnableExpr(tb.startSec, tb.endSec);
-
-    const baseLbl = `[vtbase_${i}]`;
-    const cropInLbl = `[vtcropin_${i}]`;
-    const blurredLbl = `[vtblurred_${i}]`;
-    const outLbl = `[vtovr_${i}]`;
-
-    filterSteps.push(`${currentLabel}split=2${baseLbl}${cropInLbl}`);
-    filterSteps.push(
-      `${cropInLbl}crop=${bw}:${bh}:${bx}:${by},boxblur=${lumaRadius}:2:${chromaRadius}:1${blurredLbl}`
-    );
-    filterSteps.push(
-      `${baseLbl}${blurredLbl}overlay=${bx}:${by}:shortest=1:enable='${enableExpr}'${outLbl}`
-    );
     currentLabel = outLbl;
   }
 
@@ -2055,18 +1937,6 @@ async function muxVideoWithMixedAudio(
     const wantsBlurs = Boolean(
       blurEnabled && Array.isArray(blurRegions) && blurRegions.some((r) => r && r.width > 1 && r.height > 1)
     );
-    const wantsTimedBlurs = Boolean(
-      Array.isArray(editConfig?.timedBlurs) &&
-        editConfig!.timedBlurs!.some(
-          (tb) => tb && tb.width > 1 && tb.height > 1 && Number(tb.endSec) > Number(tb.startSec)
-        )
-    );
-    const wantsTimedTexts = Boolean(
-      Array.isArray(editConfig?.timedTexts) &&
-        editConfig!.timedTexts!.some(
-          (tt) => tt && String(tt.text || '').trim().length > 0 && Number(tt.endSec) > Number(tt.startSec)
-        )
-    );
     const wantsEffectFilters = Boolean(
       effects?.colorShift || effects?.crop || effects?.zoom || effects?.grain
     );
@@ -2077,8 +1947,6 @@ async function muxVideoWithMixedAudio(
       wantsCoverBand ||
       wantsBrandLogo ||
       wantsBlurs ||
-      wantsTimedBlurs ||
-      wantsTimedTexts ||
       wantsAspectTransform ||
       wantsEffectFilters;
 
@@ -2098,7 +1966,7 @@ async function muxVideoWithMixedAudio(
     vidH = Math.max(64, vidH - (vidH % 2));
 
     const hasAss =
-      wantsSubtitles || wantsWatermarkText || wantsTimedTexts
+      wantsSubtitles || wantsWatermarkText
         ? writeAssSubtitleFile(assPath, cues || [], subtitleConfig, vidW, vidH, editConfig, safeDur)
         : false;
 
@@ -2347,15 +2215,9 @@ async function generateStandaloneRecapMp4(
       editConfig?.watermarkText?.enabled && editConfig.watermarkText.text.trim().length > 0
     );
     const wantsBrandLogo = Boolean(logoPath && editConfig?.brandLogo?.enabled);
-    const wantsTimedTexts = Boolean(
-      Array.isArray(editConfig?.timedTexts) &&
-        editConfig!.timedTexts!.some(
-          (tt) => tt && String(tt.text || '').trim().length > 0 && Number(tt.endSec) > Number(tt.startSec)
-        )
-    );
 
     const hasAss =
-      wantsSubtitles || wantsWatermarkText || wantsTimedTexts
+      wantsSubtitles || wantsWatermarkText
         ? writeAssSubtitleFile(assPath, cues || [], subtitleConfig, vidW, vidH, editConfig, safeDur)
         : false;
 
@@ -2873,9 +2735,6 @@ async function transcribeWithDirectGroqKey(
   form.append('response_format', 'verbose_json');
   form.append('temperature', '0');
   form.append('timestamp_granularities[]', 'segment');
-  if (opts.preciseMs) {
-    form.append('timestamp_granularities[]', 'word');
-  }
 
   const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
@@ -2893,13 +2752,9 @@ async function transcribeWithDirectGroqKey(
   const data = (await resp.json()) as {
     text?: string;
     segments?: Array<{ start?: number; end?: number; text?: string }>;
-    words?: Array<{ word?: string; start?: number; end?: number }>;
   };
-  const refinedSegments = opts.preciseMs
-    ? splitWhisperSegmentsIntoUtterances(data?.segments, data?.words)
-    : data?.segments;
   return formatTimedSttSegments(
-    refinedSegments,
+    data?.segments,
     String(data?.text || '').trim(),
     opts.maxSegments ?? 120,
     Boolean(opts.preciseMs)
@@ -3692,7 +3547,6 @@ async function startServer() {
             hd: Boolean(payload.effects?.outputHD),
             zm: Boolean(payload.effects?.zoom),
             cs: Boolean(payload.effects?.colorShift),
-            csp: payload.effects?.colorShiftPreset || 'vivid',
             cr: Boolean(payload.effects?.crop),
             gr: Boolean(payload.effects?.grain)
           },
@@ -3746,15 +3600,12 @@ async function startServer() {
     }));
     const lang: TargetLanguageCode = targetSubtitleLang || 'my';
 
-    // Fast path: returning to Burmese ONLY when EVERY cue is already pure Burmese (no mixed Chinese/foreign script!)
+    // Fast path: returning to Burmese when original Burmese source text is already preserved
     if (lang === 'my') {
-      const allPureBurmeseSource =
-        withSourceSaved.length > 0 &&
-        withSourceSaved.every((c) => {
-          const t = String(c.burmeseText || c.text || '').trim();
-          return !t || doesTextMatchSubtitleLanguage(t, 'my');
-        });
-      if (allPureBurmeseSource) {
+      const hasRealBurmeseSource = withSourceSaved.some((c) =>
+        doesTextMatchSubtitleLanguage(c.burmeseText || c.text, 'my')
+      );
+      if (hasRealBurmeseSource) {
         return withSourceSaved.map((c) => ({
           ...c,
           text: c.burmeseText || c.text
@@ -3816,7 +3667,7 @@ async function startServer() {
       const numberedInput = sourceLines
         .map((line, idx) => `${idx + 1}. ${line}`)
         .join('\n');
-      const prompt = `Translate all ${sourceLines.length} numbered movie subtitle lines below into natural, concise, accurate ${targetLangName} subtitles.\nCRITICAL RULES:\n- Output 100% PURE ${targetLangName} script ONLY! NEVER leave ANY untranslated Chinese (汉字), Korean, Japanese, or foreign words inside ${targetLangName} lines (if an input line is half-Burmese half-Chinese, translate the ENTIRE sentence cleanly into pure ${targetLangName}).\n- Return EVERY line numbered 1 to ${sourceLines.length} in exact 1-to-1 order.\n- Preserve character names, numbers, and dramatic meaning.\n\n${numberedInput}`;
+      const prompt = `Translate all ${sourceLines.length} numbered movie subtitle lines below into natural, concise, accurate ${targetLangName} subtitles.\nCRITICAL RULES:\n- Output strictly in ${targetLangName} script ONLY.\n- Return EVERY line numbered 1 to ${sourceLines.length} in exact 1-to-1 order.\n- Preserve character names, numbers, and dramatic meaning.\n\n${numberedInput}`;
       const subModels: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
         { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
         { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW }
@@ -4117,27 +3968,18 @@ async function startServer() {
         userGeminiApiKey?: string;
         userGroqApiKey?: string;
       };
-      if (isFreeMode && subtitleLanguage !== 'my') {
-        res.status(403).json({
-          ok: false,
-          error:
-            'Free Mode တွင် စာတန်းထိုးဘာသာစကားကို မြန်မာစာ (Burmese) တစ်မျိုးသာ အသုံးပြုနိုင်ပါသည်။ အခြားဘာသာစကားများအတွက် Credit Mode ကို အသုံးပြုပါ။'
-        });
-        return;
-      }
-      const effectiveTargetSubLang = resolveAllowedSubtitleLanguage(subtitleLanguage, Boolean(isFreeMode));
-      const translated = await translateSubtitleCuesToLanguage(cues, effectiveTargetSubLang, {
+      const translated = await translateSubtitleCuesToLanguage(cues, subtitleLanguage, {
         allowOwnerPool: !isFreeMode,
         userGeminiApiKey: typeof userGeminiApiKey === 'string' ? userGeminiApiKey.trim() : undefined,
         userGroqApiKey: typeof userGroqApiKey === 'string' ? userGroqApiKey.trim() : undefined,
         sourceLanguage
       });
       const translatedCount = translated.filter((c) =>
-        doesTextMatchSubtitleLanguage(c.text, effectiveTargetSubLang)
+        doesTextMatchSubtitleLanguage(c.text, subtitleLanguage)
       ).length;
       res.json({
         ok: true,
-        subtitleLanguage: effectiveTargetSubLang,
+        subtitleLanguage,
         translatedCount,
         cues: translated
       });
@@ -4210,33 +4052,19 @@ async function startServer() {
         return;
       }
 
-      const effectiveExportSubtitleConfig: SubtitleOverlayConfig | undefined = subtitleConfig
-        ? {
-            ...subtitleConfig,
-            subtitleLanguage: resolveAllowedSubtitleLanguage(
-              subtitleConfig.subtitleLanguage,
-              Boolean(isFreeMode)
-            ),
-            fontStyle: resolveAllowedBurmeseFontStyle(
-              subtitleConfig.fontStyle,
-              Boolean(isFreeMode)
-            )
-          }
-        : undefined;
-
       // Safety net: ensure burned-in MP4 subtitles are translated to the requested Subtitle Language
       // even if the user clicked Download immediately after switching languages
       let exportCues: SubtitleCue[] = Array.isArray(cues) ? cues : [];
       if (
-        effectiveExportSubtitleConfig?.enabled !== false &&
-        effectiveExportSubtitleConfig?.subtitleLanguage &&
+        subtitleConfig?.enabled !== false &&
+        subtitleConfig?.subtitleLanguage &&
         exportCues.length > 0 &&
-        needsSubtitleTranslation(exportCues, effectiveExportSubtitleConfig.subtitleLanguage)
+        needsSubtitleTranslation(exportCues, subtitleConfig.subtitleLanguage)
       ) {
         try {
           exportCues = await translateSubtitleCuesToLanguage(
             exportCues,
-            effectiveExportSubtitleConfig.subtitleLanguage,
+            subtitleConfig.subtitleLanguage,
             {
               allowOwnerPool: !isFreeMode,
               userGeminiApiKey: typeof userGeminiApiKey === 'string' ? userGeminiApiKey.trim() : undefined,
@@ -4245,22 +4073,13 @@ async function startServer() {
           );
         } catch {}
       }
-      if (
-        isCaptionsOnly &&
-        (effectiveExportSubtitleConfig?.subtitleLanguage || 'my') === 'my' &&
-        exportCues.length > 0
-      ) {
-        exportCues = applyBurmeseCaptionsOnlyPunctuation(exportCues, 'my');
-      }
 
       const effectiveExportEditConfig: DeepRecapEditConfig | undefined =
         isFreeMode && editConfig
           ? {
               ...editConfig,
               watermarkText: { ...editConfig.watermarkText, enabled: false },
-              brandLogo: { ...editConfig.brandLogo, enabled: false },
-              timedBlurs: [],
-              timedTexts: []
+              brandLogo: { ...editConfig.brandLogo, enabled: false }
             }
           : editConfig;
 
@@ -4269,7 +4088,6 @@ async function startServer() {
         zoom: isFreeMode ? false : Boolean(effects?.zoom),
         mirror: Boolean(effects?.mirror ?? mirrorFlip),
         colorShift: Boolean(effects?.colorShift),
-        colorShiftPreset: resolveAllowedColorShiftPresetId(effects?.colorShiftPreset, isFreeMode),
         crop: Boolean(effects?.crop),
         grain: Boolean(effects?.grain),
         pitchShift: Boolean(effects?.pitchShift)
@@ -4284,7 +4102,7 @@ async function startServer() {
         effects: effectiveExportEffects,
         blurEnabled,
         blurRegions,
-        subtitleConfig: effectiveExportSubtitleConfig,
+        subtitleConfig,
         editConfig: effectiveExportEditConfig,
         cues: exportCues
       });
@@ -4343,7 +4161,7 @@ async function startServer() {
               Boolean(effectiveExportEffects.mirror),
               false,
               exportCues,
-              effectiveExportSubtitleConfig,
+              subtitleConfig,
               Boolean(blurEnabled),
               blurRegions,
               expTag,
@@ -4358,7 +4176,7 @@ async function startServer() {
               outputVideoPath,
               durationSec,
               exportCues,
-              effectiveExportSubtitleConfig,
+              subtitleConfig,
               Boolean(blurEnabled),
               blurRegions,
               Boolean(effectiveExportEffects.mirror),
@@ -4770,6 +4588,7 @@ async function startServer() {
       mode = 'recap',
       translateAudio = 'dub',
       scriptStyle = 'narrator',
+      narrationTone = 'Dramatic',
       targetLanguage = 'my',
       voiceGender = 'male',
       customPrompt,
@@ -4804,6 +4623,7 @@ async function startServer() {
       mode?: 'recap' | 'translate';
       translateAudio?: 'dub' | 'captions-only';
       scriptStyle?: ScriptStyleId;
+      narrationTone?: RecapNarrationToneId;
       targetLanguage?: TargetLanguageCode;
       voiceGender?: VoiceGender;
       customPrompt?: string;
@@ -4837,7 +4657,6 @@ async function startServer() {
       zoom: isFreeMode ? false : Boolean(effects?.zoom),
       mirror: Boolean(effects?.mirror ?? mirrorFlip),
       colorShift: Boolean(effects?.colorShift),
-      colorShiftPreset: resolveAllowedColorShiftPresetId(effects?.colorShiftPreset, isFreeMode),
       crop: Boolean(effects?.crop),
       grain: Boolean(effects?.grain),
       pitchShift: Boolean(effects?.pitchShift ?? pitchShift)
@@ -4863,25 +4682,9 @@ async function startServer() {
         ? {
             ...editConfig,
             watermarkText: { ...editConfig.watermarkText, enabled: false },
-            brandLogo: { ...editConfig.brandLogo, enabled: false },
-            timedBlurs: [],
-            timedTexts: []
+            brandLogo: { ...editConfig.brandLogo, enabled: false }
           }
         : editConfig;
-
-    const effectiveServerSubtitleConfig: SubtitleOverlayConfig | undefined = subtitleConfig
-      ? {
-          ...subtitleConfig,
-          subtitleLanguage: resolveAllowedSubtitleLanguage(
-            subtitleConfig.subtitleLanguage,
-            Boolean(isFreeMode)
-          ),
-          fontStyle: resolveAllowedBurmeseFontStyle(
-            subtitleConfig.fontStyle,
-            Boolean(isFreeMode)
-          )
-        }
-      : undefined;
 
     let effectiveTranscriptText = transcriptText || '';
 
@@ -5000,6 +4803,10 @@ async function startServer() {
       isCaptionsOnlyMode && !isSttOnly && effectiveCaptionsEngine === 'gemini';
     const safeDuration = Math.max(6, Math.min(isFreeMode ? FREE_MAX_DURATION_SEC : 10800, probedDuration));
     const styleDef = SCRIPT_STYLE_PROMPTS[scriptStyle] || SCRIPT_STYLE_PROMPTS.narrator;
+    const toneDef = resolveRecapNarrationToneDef(narrationTone);
+    const originalStyleDirective =
+      ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES[scriptStyle] ||
+      ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES.natural;
     const systemInstruction =
       customPrompt?.trim() ||
       (isTranslateMode
@@ -5009,7 +4816,11 @@ async function startServer() {
             sttMode: isSttOnly ? sttMode : 'translate',
             speakerDiarization: Boolean(speakerDiarization)
           })
-        : styleDef.systemPrompt);
+        : buildEnhancedRecapSystemPrompt({
+            scriptStyle,
+            narrationTone: toneDef.id,
+            targetLanguage
+          }));
 
     const fallbackAssets = buildSyncedRecapCues(
       safeDuration,
@@ -5019,6 +4830,7 @@ async function startServer() {
     );
 
     let finalTitle = fallbackAssets.title;
+    let finalMasterBlueprint = '';
     let finalScriptText = fallbackAssets.scriptText;
     let finalCues = fallbackAssets.cues;
     let finalHighlights = fallbackAssets.highlightClips;
@@ -5042,12 +4854,12 @@ async function startServer() {
     }
 
     // 1b. Speech-to-Text pre-pass (strict 35s overall ceiling so 48% NEVER stalls indefinitely)
-    // Provides millisecond speech-turn timing anchors for both Whisper Mode AND Gemini Mode
-    // (Gemini still listens directly to audio + reads visual frames, while locking sync & zero-skip coverage to exact speech timing!).
-    onProgress(48, 'Listening to original audio...');
+    // Skip Whisper STT when user explicitly selected Gemini Direct in Captions-Only mode so
+    // Whisper hallucinations never contaminate Gemini's direct audio + visual subtitle reading.
+    onProgress(48, isGeminiDirectCaptions ? 'Preparing direct audio & frames...' : 'Listening to original audio...');
     let groqTranscript = '';
     let sttProviderUsed: 'cloudflare-workers-ai' | 'groq' | 'none' = 'none';
-    if (!isWeddingDramaClip && !effectiveTranscriptText && extractedAudioBuffer) {
+    if (!isGeminiDirectCaptions && !isWeddingDramaClip && !effectiveTranscriptText && extractedAudioBuffer) {
       const sttOrder = resolveSttStrategyForMode(
         Boolean(isFreeMode),
         Boolean(freeGroqKey),
@@ -5144,10 +4956,7 @@ async function startServer() {
         const timelineAnchorNote = isLongTimeline && !isTranslateMode
           ? `\n- MULTI-MINUTE SYNC ANCHORS: Distribute cues smoothly across ALL acts—Opening (0s–${q1Sec}s), Rising Conflict (${q1Sec}s–${q2Sec}s), Turning Point & Climax (${q2Sec}s–${q3Sec}s), and Finale (${q3Sec}s–${Math.round(safeDuration)}s)—locked directly to the timestamped transcript/audio at those exact seconds!`
           : '';
-        const timeWindows = computeAudioScriptWindows(
-          safeDuration,
-          isGeminiDirectCaptions ? 24 : isCaptionsOnlyMode ? 30 : 75
-        );
+        const timeWindows = computeAudioScriptWindows(safeDuration, isCaptionsOnlyMode ? 30 : 75);
 
         const extractVisualKeyframesForSegment = async (
           srcVideoPath: string | null,
@@ -5158,19 +4967,10 @@ async function startServer() {
         ): Promise<Array<{ relSec: number; relMs: number; timeBadge: string; base64: string }>> => {
           if (!srcVideoPath || !fs.existsSync(srcVideoPath)) return [];
           if (isTranslateMode && (!isCaptionsOnlyMode || Boolean(isSttOnly))) return [];
-          // For Translate -> Captions-Only (Gemini Direct), include 10 crisp keyframes per 24s window (~1 every 2.4s)
-          // so Gemini clearly reads burned-in Chinese/foreign dialogue subtitles and verifies true meaning alongside audio.
           const useLightCaptionsFrames = isCaptionsOnlyMode && !isSttOnly;
-          const maxFrames = isGeminiDirectCaptions
-            ? 10
-            : useLightCaptionsFrames
-              ? 10
-              : prioritizeEndingTail
-                ? 22
-                : 16;
           const plan = computeVisualKeyframePlan(
             segDurSec,
-            maxFrames,
+            useLightCaptionsFrames ? 12 : prioritizeEndingTail ? 22 : 16,
             useLightCaptionsFrames ? false : prioritizeEndingTail
           );
 
@@ -5343,17 +5143,11 @@ async function startServer() {
             : '';
           const partBadge =
             totalWins > 1
-              ? isTranslateMode
-                ? `\nAudio Segment: Part ${winIndex + 1} of ${totalWins} (Global video time ${Math.floor(winStartSec / 60)}:${String(Math.round(winStartSec % 60)).padStart(2, '0')} to ${Math.floor(winEndSec / 60)}:${String(Math.round(winEndSec % 60)).padStart(2, '0')}; ALL output cue timestamps MUST be RELATIVE to this segment from 0ms to ${Math.round(winDurSec * 1000)}ms).${
-                    winIndex > 0 && prevSummaryHint
-                      ? `\nPRONOUN CONTEXT ONLY (do NOT repeat or narrate): Previous spoken lines were "${prevSummaryHint}".`
-                      : ''
-                  }`
-                : `\nVideo Segment: Part ${winIndex + 1} of ${totalWins} (Global video time ${Math.floor(winStartSec / 60)}:${String(Math.round(winStartSec % 60)).padStart(2, '0')} to ${Math.floor(winEndSec / 60)}:${String(Math.round(winEndSec % 60)).padStart(2, '0')}; output cue timestamps MUST be relative to this segment from 0ms to ${Math.round(winDurSec * 1000)}ms).${
-                    winIndex > 0
-                      ? `\nCONTINUATION & FACTUAL CONSISTENCY RULE: This is Part ${winIndex + 1} starting at ${Math.floor(winStartSec / 60)}:${String(Math.round(winStartSec % 60)).padStart(2, '0')}. Keep exact character identities, room numbers, locations, and plot facts consistent with earlier segments and do NOT restart the opening hook!${prevSummaryHint ? ` Previous story context: "${prevSummaryHint}" — continue seamlessly without repeating.` : ''}`
-                      : '\nSEGMENT 1 RULE: Narrate ONLY the events in this first segment. Do NOT guess or invent how the movie ends later!'
-                  }`
+              ? `\nVideo Segment: Part ${winIndex + 1} of ${totalWins} (Global video time ${Math.floor(winStartSec / 60)}:${String(Math.round(winStartSec % 60)).padStart(2, '0')} to ${Math.floor(winEndSec / 60)}:${String(Math.round(winEndSec % 60)).padStart(2, '0')}; output cue timestamps MUST be relative to this segment from 0ms to ${Math.round(winDurSec * 1000)}ms).${
+                  winIndex > 0
+                    ? `\nCONTINUATION & FACTUAL CONSISTENCY RULE: This is Part ${winIndex + 1} starting at ${Math.floor(winStartSec / 60)}:${String(Math.round(winStartSec % 60)).padStart(2, '0')}. Keep exact character identities, room numbers, locations, and plot facts consistent with earlier segments and do NOT restart the opening hook!${prevSummaryHint ? ` Previous story context: "${prevSummaryHint}" — continue seamlessly without repeating.` : ''}`
+                    : '\nSEGMENT 1 RULE: Narrate ONLY the events in this first segment. Do NOT guess or invent how the movie ends later!'
+                }`
               : '';
           const visualKeyframeNotice = hasVisualKeyframes
             ? `\n- MULTIMODAL VISUAL SCENE KEYFRAMES & BURNED-IN SUBTITLES ATTACHED: Timestamped scene frames [Visual Scene Frame at MM:SS (XXXXms)] and audio cover ONLY this exact segment. CAREFULLY READ any burned-in on-screen subtitles (Chinese/Korean/Japanese/Thai/English text at the bottom of the frames) together with the spoken audio & transcript so exact numbers, room numbers, names, and dialogue meanings are 100% accurate—never guess wrong numbers, never jump ahead, and never invent unrelated filler!`
@@ -5362,41 +5156,31 @@ async function startServer() {
           if (isTranslateMode) {
             const captionsVisualHint =
               isCaptionsOnlyMode && hasVisualKeyframes
-                ? `\n- BURNED-IN ON-SCREEN SUBTITLE CROSS-CHECK: Visual scene frames are attached so you can cross-read any burned-in original spoken subtitles on screen alongside the spoken audio — NEVER translate on-screen time-skip cards like "10 minutes later" or silent title cards!`
+                ? `\n- BURNED-IN ON-SCREEN SUBTITLE CROSS-CHECK: Visual scene frames are attached so you can cross-read any burned-in original subtitles on screen alongside the spoken audio and Whisper transcript — if any spoken line was soft or masked by background music, capture and translate it too so ZERO lines are missed!`
                 : '';
             const myanmarAiyaHint =
               targetLanguage === 'my' && !(isSttOnly && sttMode === 'transcribe')
-                ? `\n- ACCURATE CONTEXTUAL MEANING (NO LITERAL NONSENSE!): Understand who is speaking, the emotional tone, slang, and idioms from the audio + frames + surrounding lines, then write natural, 100% accurate spoken Burmese matching the true meaning of each sentence (if the STT hint below has homophone typos, ALWAYS trust the actual spoken voice and burned-in subtitles on the frames!).\n- STRICT "哎呀" (Āiyā) RULE: ONLY when the speaker literally says "哎呀" (Āiyā), translate that exact word as "အိုက်ယား". NEVER use "အိုက်ယား" for any other exclamation ("啊", "啊呀", "哎哟", "哇", "哦", "天啊", "糟糕", "喂", "嘿") or unrelated dialogue!`
-                : '';
-            const pureTargetLanguageRule =
-              !(isSttOnly && sttMode === 'transcribe')
-                ? `\n- 100% PURE ${langLabel} OUTPUT ONLY (ZERO MIXED SCRIPT!): Translate EVERY SINGLE spoken word completely into natural ${langLabel}! NEVER leave ANY untranslated Chinese (汉字), Korean (한글), Japanese, Thai, or source-language words inside cue.text (e.g. NEVER output half-Burmese half-Chinese like "အိုက်ယား...到家了宝宝...下车" — ALWAYS translate 100% into pure natural ${langLabel}!).`
+                ? `\n- STRICT "哎呀" (Āiyā) RULE: ONLY when the speaker literally says "哎呀" (Āiyā), translate that exact word as "အိုက်ယား". NEVER use "အိုက်ယား" for any other exclamation ("啊", "啊呀", "哎哟", "哇", "哦", "天啊", "糟糕", "喂", "嘿") or unrelated dialogue!`
                 : '';
             return `Segment Duration: ${winDurSec} seconds (${Math.round(winDurSec * 1000)} ms).${partBadge}
 STT Engine: ${sttModel}.
 Task: ${
               isSttOnly && sttMode === 'transcribe'
                 ? 'Verbatim Speech-to-Text (STT) Subtitles in Original Spoken Language (DO NOT translate, DO NOT summarize).'
-                : `Cinematic Movie Dialogue Translation (${isCaptionsOnlyMode ? 'Captions Only — Subtitles Match Original Spoken Audio' : 'Dialogue Dubbing'})`
+                : `Cinematic Movie Dialogue Translation (${isCaptionsOnlyMode ? 'Captions Only — Subtitles Match Original Audio' : 'Dialogue Dubbing'})`
             }.
 Target Language: ${isSttOnly && sttMode === 'transcribe' ? 'Original Spoken Language of Audio' : langLabel}.
 Video Title / Filename: ${title || 'Movie Clip'}.
-${
-              winContext
-                ? `Millisecond Speech Timing Anchors & Rough STT Hint for THIS exact segment (0ms to ${Math.round(winDurSec * 1000)}ms — NOTE: STT text may contain Chinese/Asian homophone typos, so ALWAYS prioritize the actual spoken audio${hasVisualKeyframes ? ' and burned-in on-screen subtitles in the attached frames' : ''} to get the 100% exact true meaning! Translate EVERY SINGLE spoken line without skipping ANY, and LOCK each cue's start_ms & end_ms tightly to when that speaker starts and stops talking!):\n${winContext}`
-                : isSttOnly && sttMode === 'transcribe'
-                  ? 'Listen carefully to the attached audio segment and transcribe every actual spoken human dialogue line verbatim at its exact millisecond timestamp.'
-                  : `Listen carefully to the attached audio segment${hasVisualKeyframes ? ' and cross-check any burned-in dialogue subtitles visible in the attached frames' : ''}, then TRANSLATE every actual spoken human dialogue line 100% into pure ${langLabel} with accurate contextual meaning at its exact millisecond timestamp.`
-            }
+${winContext ? `Timestamped Source Speech Transcript for this segment (0ms to ${Math.round(winDurSec * 1000)}ms):\n${winContext}` : 'Listen carefully to the attached audio segment and transcribe/translate every spoken dialogue line at its exact timestamp.'}
 
 CRITICAL DIALOGUE & TIMING RULES:
-- ONLY output actual SPOKEN human dialogue heard in THIS audio segment! NEVER invent movie-recap commentary, time-skip intertitles (such as "10 မိနစ်ကြာပြီးသောအခါ", "10 minutes later", "နာရီကြာပြီးသောအခါ", "အဲဒီအချိန်မှာပဲ", "နောက်ဆုံးမှာတော့"), or subtitles during music-only / silent parts! If this segment has only music or silence with no speech, return an empty cues array [].${pureTargetLanguageRule}${
+- ONLY output actual spoken dialogue / speech cues heard in THIS segment (NEVER summarize or narrate like a third-person movie recap!).${
               isCaptionsOnlyMode
-                ? `\n- ONE SPEAKER = ONE SEPARATE CUE WITH CLEAN PAUSE GAPS (NEVER MERGE OR CHAIN CONTINUOUSLY!): Whenever Speaker A finishes and Speaker B replies (or a character speaks a second separate sentence), you MUST end Speaker A's cue the EXACT millisecond Speaker A stops speaking and create a BRAND NEW separate cue object for Speaker B with Speaker B's own exact start_ms and end_ms! Leave an uncaptioned gap between speaker turns — NEVER stretch Speaker A's end_ms up to Speaker B's start_ms and NEVER join two people's lines into one cue.\n- ZERO-SKIP 100% SPOKEN COVERAGE: Translate EVERY SINGLE spoken sentence and short 1–3 word reaction (such as "等等", "什么?", "好", "快走") into its own individual cue locked to the exact voice timing!`
+                ? `\n- ONE SPEAKER = ONE SEPARATE CUE (NEVER MERGE TWO PEOPLE!): Whenever Speaker A finishes and Speaker B replies (or a character speaks a second separate sentence), you MUST create a BRAND NEW separate cue object with its own exact start_ms and end_ms! NEVER join two people's dialogue or a question + answer into one cue (NEVER output "- Line A - Line B" or "Line A? Line B" together).\n- ZERO-SKIP 100% COVERAGE: Translate EVERY SINGLE spoken sentence and short 1–3 word reaction (such as "等等", "什么?", "好", "快走") into its own individual cue. NEVER drop, skip, or merge lines!`
                 : ''
             }${captionsVisualHint}${myanmarAiyaHint}
-- Lock every cue start_ms and end_ms directly to the exact milliseconds within THIS segment (0ms to ${Math.floor(winDurSec * 1000)}ms) when that ONE speaker talks. Leave silent/music-only pauses completely uncaptioned.
-- All timestamps (start_ms, end_ms) MUST be in MILLISECONDS (0 to ${Math.round(winDurSec * 1000)}) and strictly increasing.
+- Lock every cue start_ms and end_ms directly to the exact milliseconds within this segment (0ms to ${Math.floor(winDurSec * 1000)}ms) when that ONE speaker talks. Leave truly silent/music-only pauses uncaptioned.
+- All timestamps (start_ms, end_ms) MUST be in MILLISECONDS and strictly increasing.
 - ${isCaptionsOnlyMode ? 'Keep each subtitle cue to ONE single speaker\'s short utterance (1 clean line, 1 to 10 words, max ~46 characters, ~0.5s–2.5s).' : phraseLengthRule}`;
           }
 
@@ -5405,11 +5189,15 @@ CRITICAL DIALOGUE & TIMING RULES:
             return `Segment Duration: ${winDurSec} seconds (${Math.round(winDurSec * 1000)} ms).${partBadge}
 STT Engine: ${sttModel}.
 Mode: Hybrid Movie Recap + Direct Quoted Character Dialogue (${styleDef.labelEn}).
+Script Style Directive: ${originalStyleDirective}
+${toneDef.prompt}
 Target Language: ${langLabel}.
 Video Title / Filename: ${title || 'Dramatic Movie Clip'}.
 ${winContext ? `Timestamped Source Transcript / Scene Timeline for THIS segment (LOCK every cue's start_ms & end_ms directly to these exact [MM:SS - MM:SS] timestamps and visual keyframes from 0ms to ${Math.round(winDurSec * 1000)}ms — cross-verify with the attached audio, visual frames, and any burned-in on-screen subtitles so character roles, ages, numbers, and dialogue meaning stay 100% accurate):\n${winContext}${winSceneGuide}` : 'Examine the attached timestamped visual keyframes (including any burned-in on-screen subtitles) and audio segment carefully, covering 0ms to ' + Math.round(winDurSec * 1000) + 'ms.'}
 
-CRITICAL HYBRID RECAP + DIRECT DIALOGUE RULES:
+CRITICAL HYBRID RECAP + DIRECT DIALOGUE & MASTER BLUEPRINT RULES:
+- MASTER STORY BLUEPRINT (masterBlueprint): Include a concise chronological Master Story Blueprint (premise, characters, key turning points, resolution) in ${langLabel} strictly faithful to observed events.
+- MAIN SPOKEN SCRIPT (scriptText): Write the cohesive spoken recap script matching the blueprint, then output synced millisecond cues matching it.
 - STRICT FACTUAL, NUMBER & ON-SCREEN SUBTITLE ACCURACY: Translate and narrate ONLY the real dialogue, burned-in on-screen subtitles, visual scenes, exact ages/numbers/room numbers, and character actions present in THIS segment. NEVER substitute wrong numbers and NEVER invent generic filler!${visualKeyframeNotice}${timelineAnchorNote}
 - SCENE SPLIT RULE (NON-DIALOGUE vs ACTIVE SPEECH):
   1) Before or between character speaking scenes (setup, actions, reveals, twists): Narrate in crisp third-person Burmese Movie Recap style ("ကောင်မလေးတစ်ယောက်ဟာ", "သူဟာ", "ဒါပေမဲ့...", "...ခဲ့ပါတယ်").
@@ -5424,11 +5212,15 @@ CRITICAL HYBRID RECAP + DIRECT DIALOGUE RULES:
           return `Segment Duration: ${winDurSec} seconds (${Math.round(winDurSec * 1000)} ms).${partBadge}
 STT Engine: ${sttModel}.
 Mode: Movie Recap (${styleDef.labelEn}) — STRICT THIRD-PERSON MOVIE STORYTELLER (NOT DIALOGUE TRANSLATION).
+Script Style Directive: ${originalStyleDirective}
+${toneDef.prompt}
 Target Language: ${langLabel}.
 Video Title / Filename: ${title || 'Dramatic Movie Clip'}.
 ${winContext ? `Timestamped Source Transcript / Scene Timeline for THIS segment (LOCK every cue's start_ms & end_ms directly to these exact [MM:SS - MM:SS] timestamps and visual keyframes from 0ms to ${Math.round(winDurSec * 1000)}ms — cross-verify with the attached audio, visual frames, and any burned-in on-screen subtitles so exact numbers, room numbers, character roles, and dialogue meaning stay 100% accurate throughout the video, converting dialogue + visual action into accurate 3rd-person narration!):\n${winContext}${winSceneGuide}` : 'Examine the attached timestamped visual keyframes (including any burned-in on-screen subtitles) and audio segment carefully, and narrate ONLY what actually happens and is spoken in this segment in third-person movie recap style from 0ms to ' + Math.round(winDurSec * 1000) + 'ms.'}
 
-CRITICAL MOVIE RECAP NARRATION & TIMESTAMP SYNC RULES:
+CRITICAL MOVIE RECAP NARRATION, MASTER BLUEPRINT & TIMESTAMP SYNC RULES:
+- MASTER STORY BLUEPRINT (masterBlueprint): First summarize the chronological Master Story Blueprint (premise, characters, key turning points, climax, and outcome) in ${langLabel} strictly from observed frames and audio.
+- MAIN SPOKEN SCRIPT (scriptText): Write a cohesive Main Spoken Script built directly from the Master Story Blueprint in the selected Script Style and Narration Tone, then split it cleanly into synced millisecond cues.
 - STRICT FACTUAL, NUMBER & ON-SCREEN SUBTITLE ACCURACY: Translate and narrate ONLY the real dialogue, burned-in on-screen subtitles, visual scenes, plot events, exact numbers/room numbers, and character actions present in THIS segment. NEVER substitute wrong numbers (e.g., if the frame or audio says 214, write ၂၁၄) and NEVER invent generic filler storylines!${visualKeyframeNotice}${timelineAnchorNote}
 - CHARACTER & FACT CONSISTENCY ACROSS ENTIRE TIMELINE: Maintain the exact same character identities, relationships, room numbers, and locations established in the video without contradicting earlier scenes.
 - STRICT THIRD-PERSON RECAP NARRATION ONLY: You are a movie recap narrator telling the story to viewers in third person ("သူက", "သူမက", "ကောင်လေးက", "ကောင်မလေးက", "သူတို့က"). NEVER write first-person or second-person character dialogue ("ငါ", "မင်း", "နင်") as if dubbing the actors! Always convert character dialogue into accurate reported third-person Burmese recap narration.
@@ -5531,20 +5323,14 @@ CRITICAL MOVIE RECAP NARRATION & TIMESTAMP SYNC RULES:
                       config: {
                         systemInstruction,
                         ...(supportsThinkingLevel
-                          ? {
-                              thinkingConfig: {
-                                thinkingLevel:
-                                  isGeminiDirectCaptions && targetModel !== 'gemini-3.1-flash-lite'
-                                    ? ThinkingLevel.MEDIUM
-                                    : ThinkingLevel.LOW
-                              }
-                            }
+                          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                           : {}),
                         responseMimeType: 'application/json',
                         responseSchema: {
                           type: Type.OBJECT,
                           properties: {
                             title: { type: Type.STRING },
+                            masterBlueprint: { type: Type.STRING },
                             scriptText: { type: Type.STRING },
                             cues: {
                               type: Type.ARRAY,
@@ -5782,8 +5568,7 @@ ${prevTailHint ? `Previous dialogue context (for pronoun/story consistency ONLY 
 - Output EXACTLY ${batch.length} items in cues[] matching lines 1..${batch.length} in order.
 - Keep each item's EXACT start_ms and end_ms from the input.
 - Natural movie subtitle dialogue only (NO third-person movie recap narration!).
-- 100% PURE ${langLabel} ONLY: NEVER leave any Chinese (汉字), Korean, Japanese, or untranslated source words inside cues[].text!
-- Fix obvious minor speech-to-text homophone typos using conversation context so the ${langLabel} meaning is 100% natural and accurate.${aiyaBatchRule}
+- Fix obvious minor speech-to-text homophone typos using conversation context so the Burmese meaning is 100% natural and accurate.${aiyaBatchRule}
 
 LINES TO TRANSLATE:
 ${numberedLines}
@@ -5872,7 +5657,6 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
 
               let winAudioBase64: string | null = null;
               let winAudioBuffer: Buffer | null = null;
-              let winSpeechGuide = '';
               if (inputVideoPath && fs.existsSync(inputVideoPath)) {
                 const winMp3Path = path.join(JOBS_TEMP_DIR, `${jobId}_win_${win.index}.mp3`);
                 try {
@@ -5897,24 +5681,6 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
                   if (fs.existsSync(winMp3Path) && fs.statSync(winMp3Path).size > 200) {
                     winAudioBuffer = fs.readFileSync(winMp3Path);
                     winAudioBase64 = winAudioBuffer.toString('base64');
-                    if (isGeminiDirectCaptions) {
-                      try {
-                        const silOut = await execFileAsync('ffmpeg', [
-                          '-i',
-                          winMp3Path,
-                          '-af',
-                          'silencedetect=noise=-34dB:d=0.45',
-                          '-f',
-                          'null',
-                          '-'
-                        ]);
-                        const intervals = parseFfmpegSilenceDetectToSpeechIntervals(
-                          silOut?.stderr || '',
-                          win.durationSec
-                        );
-                        winSpeechGuide = formatSpeechIntervalsGuide(intervals);
-                      } catch {}
-                    }
                   }
                   if (fs.existsSync(winMp3Path)) fs.unlinkSync(winMp3Path);
                 } catch {}
@@ -5928,11 +5694,10 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
                 win.index === timeWindows.length - 1
               );
 
-              let winTranscript = sliceTimedTranscriptForWindow(effectiveContext, win.startSec, win.endSec);
-              if (!winTranscript && isGeminiDirectCaptions) {
-                winTranscript = winSpeechGuide;
-              }
-              if (!winTranscript && winAudioBuffer) {
+              let winTranscript = isGeminiDirectCaptions
+                ? ''
+                : sliceTimedTranscriptForWindow(effectiveContext, win.startSec, win.endSec);
+              if (!isGeminiDirectCaptions && !winTranscript && winAudioBuffer) {
                 try {
                   const winSttOpts = isTranslateMode
                     ? { maxSegments: 1000, preciseMs: true }
@@ -5953,12 +5718,6 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
                 winKeyframes.length === 0
               ) {
                 throw new Error('CORRUPT_UPLOADED_VIDEO: Uploaded video could not be decoded for audio or frames');
-              }
-
-              // CRITICAL SYNC GUARD: In multi-window mode, NEVER attach full-video `extractedAudioBase64`
-              // when a window's sliced audio failed—that would feed 0:00..END audio into a mid-video window!
-              if (!winAudioBase64 && isGeminiDirectCaptions) {
-                continue;
               }
 
               const winPrompt = buildPromptForWindow(
@@ -5990,7 +5749,7 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
                     data: winAudioBase64
                   }
                 });
-              } else if (extractedAudioBase64 && !isTranslateMode) {
+              } else if (extractedAudioBase64) {
                 winParts.push({
                   inlineData: {
                     mimeType: 'audio/mp3',
@@ -6000,57 +5759,41 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
               }
               winParts.push({ text: winPrompt });
 
-              try {
-                const winResp = await invokeGeminiWithParts(winParts);
-                if (!winResp?.text) {
-                  if (isGeminiDirectCaptions) {
-                    console.warn(`[Gemini Captions] Empty response for window ${win.index + 1}; continuing remaining windows`);
-                    continue;
-                  }
-                  throw new Error(`Empty Gemini response for window ${win.index + 1}`);
-                }
-                const winParsed = JSON.parse(winResp.text);
-                if (win.index === 0 && winParsed.title) {
-                  finalTitle = winParsed.title;
-                }
-                let winCues = parseWindowResponseCues(
-                  winParsed,
-                  win.durationSec,
-                  Math.round(win.startSec * 1000)
-                );
-                if (isCaptionsOnlyMode) {
-                  winCues = sanitizeCaptionsOnlyDialogueCues(winCues);
-                }
-                if (winCues.length === 0) {
-                  if (isCaptionsOnlyMode) {
-                    // Music-only / silent movie interval legitimately has 0 spoken cues — do NOT throw away prior windows!
-                    continue;
-                  }
-                  throw new Error(`Zero cues parsed for window ${win.index + 1}`);
-                }
-                const numberCues = winCues
-                  .map((c) => c.text)
-                  .filter((t) => /[0-9၀-၉]/.test(t))
-                  .slice(-2);
-                const recentContextBits = isTranslateMode
-                  ? winCues.slice(-2).map((c) => c.text).filter(Boolean)
-                  : Array.from(
-                      new Set([
-                        winCues[0]?.text,
-                        ...numberCues,
-                        winCues[winCues.length - 2]?.text,
-                        winCues[winCues.length - 1]?.text
-                      ])
-                    ).filter(Boolean);
-                storyContextHint = recentContextBits.join(' -> ');
-                stitchedCues.push(...winCues);
-              } catch (singleWinErr) {
-                if (isGeminiDirectCaptions && stitchedCues.length > 0) {
-                  console.warn(`[Gemini Captions] Window ${win.index + 1} failed; preserving ${stitchedCues.length} synced cues:`, singleWinErr);
-                  continue;
-                }
-                throw singleWinErr;
+              const winResp = await invokeGeminiWithParts(winParts);
+              if (!winResp?.text) {
+                throw new Error(`Empty Gemini response for window ${win.index + 1}`);
               }
+              const winParsed = JSON.parse(winResp.text);
+              if (win.index === 0 && winParsed.title) {
+                finalTitle = winParsed.title;
+              }
+              if (typeof winParsed.masterBlueprint === 'string' && winParsed.masterBlueprint.trim()) {
+                finalMasterBlueprint = finalMasterBlueprint
+                  ? `${finalMasterBlueprint}\n${winParsed.masterBlueprint.trim()}`
+                  : winParsed.masterBlueprint.trim();
+              }
+              const winCues = parseWindowResponseCues(
+                winParsed,
+                win.durationSec,
+                Math.round(win.startSec * 1000)
+              );
+              if (winCues.length === 0) {
+                throw new Error(`Zero cues parsed for window ${win.index + 1}`);
+              }
+              const numberCues = winCues
+                .map((c) => c.text)
+                .filter((t) => /[0-9၀-၉]/.test(t))
+                .slice(-2);
+              const recentContextBits = Array.from(
+                new Set([
+                  winCues[0]?.text,
+                  ...numberCues,
+                  winCues[winCues.length - 2]?.text,
+                  winCues[winCues.length - 1]?.text
+                ])
+              ).filter(Boolean);
+              storyContextHint = recentContextBits.join(' -> ');
+              stitchedCues.push(...winCues);
             }
 
             if (stitchedCues.length > 0) {
@@ -6100,28 +5843,9 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
           ) {
             throw new Error('CORRUPT_UPLOADED_VIDEO: Uploaded video could not be decoded for audio or frames');
           }
-          let singlePassSpeechGuide = '';
-          if (isGeminiDirectCaptions && inputVideoPath && fs.existsSync(inputVideoPath)) {
-            try {
-              const silOut = await execFileAsync('ffmpeg', [
-                '-i',
-                inputVideoPath,
-                '-t',
-                String(safeDuration),
-                '-af',
-                'silencedetect=noise=-34dB:d=0.45',
-                '-f',
-                'null',
-                '-'
-              ]);
-              singlePassSpeechGuide = formatSpeechIntervalsGuide(
-                parseFfmpegSilenceDetectToSpeechIntervals(silOut?.stderr || '', safeDuration)
-              );
-            } catch {}
-          }
           const singlePassPrompt = buildPromptForWindow(
             safeDuration,
-            effectiveContext || singlePassSpeechGuide,
+            isGeminiDirectCaptions ? '' : effectiveContext,
             0,
             1,
             0,
@@ -6157,13 +5881,16 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
           if (response?.text) {
             const parsed = JSON.parse(response.text);
             if (parsed.title) finalTitle = parsed.title;
-            let parsedSingleCues = parseWindowResponseCues(parsed, safeDuration, 0);
-            if (isCaptionsOnlyMode) {
-              parsedSingleCues = sanitizeCaptionsOnlyDialogueCues(parsedSingleCues);
+            if (typeof parsed.masterBlueprint === 'string' && parsed.masterBlueprint.trim()) {
+              finalMasterBlueprint = parsed.masterBlueprint.trim();
             }
+            const parsedSingleCues = parseWindowResponseCues(parsed, safeDuration, 0);
             if (parsedSingleCues.length > 0) {
               finalCues = parsedSingleCues.map((c, idx) => ({ ...c, id: `cue-${idx + 1}` }));
-              finalScriptText = finalCues.map((c) => c.text).join(' ');
+              finalScriptText =
+                typeof parsed.scriptText === 'string' && parsed.scriptText.trim().length > 10
+                  ? parsed.scriptText.trim()
+                  : finalCues.map((c) => c.text).join(' ');
               if (Array.isArray(parsed.highlight_clips) && parsed.highlight_clips.length > 0) {
                 finalHighlights = parsed.highlight_clips;
               }
@@ -6176,25 +5903,12 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
           }
         }
 
-        // 2b-snap. Lock Gemini Captions-Only cues tightly to exact millisecond Whisper speech-turn anchors
-        // whenever available so Gemini's multimodal translation (female "ရှင်" + burned-in subtitle reading)
-        // stays 100% synced to real voice onset/offset with clean pauses between speakers.
-        if (
-          isGeminiDirectCaptions &&
-          !whisperLockedSucceeded &&
-          usedLiveGemini &&
-          effectiveContext &&
-          finalCues.length > 0
-        ) {
-          finalCues = snapGeminiCaptionsToSpeechAnchors(finalCues, effectiveContext, safeDuration);
-          finalScriptText = finalCues.map((c) => c.text).join(' ');
-        }
-
         // 2c. Captions-Only Missing-Line Coverage Audit & Targeted 1-to-1 Repair Pass
-        // Runs whenever timestamped speech anchors exist (both standard & Gemini Mode) so zero spoken lines are skipped!
+        // Only run when Whisper transcript was actually used (skip in Gemini Direct mode and Whisper 1:1 locked mode).
         if (
           isCaptionsOnlyMode &&
           !whisperLockedSucceeded &&
+          !isGeminiDirectCaptions &&
           !(isSttOnly && sttMode === 'transcribe') &&
           usedLiveGemini &&
           effectiveContext
@@ -6210,7 +5924,7 @@ Return JSON { title: "${String(finalTitle || title || 'Captions').replace(/"/g, 
               const repairLinesText = uncoveredSegs
                 .map((seg, idx) => `${idx + 1}. [${seg.start_ms}ms - ${seg.end_ms}ms] ${seg.text}`)
                 .join('\n');
-              const repairPrompt = `You MUST translate ALL ${uncoveredSegs.length} missed spoken dialogue lines below 100% into pure, natural, accurate ${langLabel} (1-to-1, do NOT skip ANY line, ZERO untranslated Chinese/source words, fix any obvious STT homophone typos using conversation context!).
+              const repairPrompt = `You MUST translate ALL ${uncoveredSegs.length} missed spoken dialogue lines below into ${langLabel} (1-to-1, do NOT skip ANY line!).
 ${targetLanguage === 'my' ? 'STRICT RULE: ONLY when a line literally says "哎呀" (Āiyā), translate that exact word as "အိုက်ယား". NEVER use "အိုက်ယား" for any other exclamation or line.\n' : ''}Keep the EXACT start_ms and end_ms milliseconds for every single item:
 ${repairLinesText}
 
@@ -6277,12 +5991,12 @@ Return JSON { title: "${String(finalTitle || 'Captions').replace(/"/g, '')}", sc
                       : 'English';
           const rescueUserPrompt = `Video Duration: ${safeDuration}s (${Math.round(safeDuration * 1000)}ms).
 Target Language: ${rescueLangLabel}.
-Mode: ${isTranslateMode ? 'Dialogue Translation' : scriptStyle === 'hybrid' ? 'Movie Recap (Hybrid Dialogue) - 3rd-person narration for setup scenes + direct quoted character dialogue ("...") for active speech' : `Movie Recap (${styleDef.labelEn}) - STRICT 3rd-person movie storytelling`}.
+Mode: ${isTranslateMode ? 'Dialogue Translation' : scriptStyle === 'hybrid' ? 'Movie Recap (Hybrid Dialogue) - 3rd-person narration for setup scenes + direct quoted character dialogue ("...") for active speech' : `Movie Recap (${styleDef.labelEn}) - STRICT 3rd-person movie storytelling`}.${!isTranslateMode ? `\nNarration Tone: ${toneDef.id} (${toneDef.prompt})` : ''}
 Timestamped Source Speech Transcript:
 ${transcriptContextForRescue}
 
 Return ONLY valid JSON matching:
-{"title":"Short title","scriptText":"Full script","cues":[{"start_ms":80,"end_ms":2800,"text":"..."}]}
+${isTranslateMode ? '{"title":"Short title","scriptText":"Full script","cues":[{"start_ms":80,"end_ms":2800,"text":"..."}]}' : '{"title":"Short title","masterBlueprint":"Concise Master Story Blueprint (Hook, Characters, Key Turning Points, Ending) in target language","scriptText":"Full Main Spoken Script","cues":[{"start_ms":80,"end_ms":2800,"text":"..."}]}'}
 Generate concise, natural, strictly increasing millisecond cues covering 0ms to ${Math.round(safeDuration * 1000)}ms based ONLY on the real transcript above.`;
 
           let rescueRawJsonText = '';
@@ -6386,7 +6100,13 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
                   ? normalizeDialogueSubtitleCues(splitRescue, safeDuration)
                   : normalizeRecapTimelineCues(splitRescue, safeDuration);
                 finalCues = normRescue.map((c, idx) => ({ ...c, id: `cue-${idx + 1}` }));
-                finalScriptText = finalCues.map((c) => c.text).join(' ');
+                finalScriptText =
+                  typeof parsedRescue.scriptText === 'string' && parsedRescue.scriptText.trim().length > 20
+                    ? parsedRescue.scriptText.trim()
+                    : finalCues.map((c) => c.text).join(' ');
+                if (typeof parsedRescue.masterBlueprint === 'string' && parsedRescue.masterBlueprint.trim()) {
+                  finalMasterBlueprint = parsedRescue.masterBlueprint.trim();
+                }
                 if (parsedRescue.title) finalTitle = String(parsedRescue.title);
                 usedLiveGemini = true;
                 geminiFailureReason = '';
@@ -6406,9 +6126,6 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
         effectiveTranscriptText || groqTranscript,
         targetLanguage
       );
-      if (isCaptionsOnlyMode) {
-        finalCues = applyBurmeseCaptionsOnlyPunctuation(finalCues, targetLanguage);
-      }
       finalScriptText = finalCues.map((c) => c.text).join(' ');
     }
 
@@ -6568,90 +6285,22 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
         effectiveTranscriptText || groqTranscript,
         targetLanguage
       );
-      if (isCaptionsOnlyMode) {
-        finalCues = sanitizeCaptionsOnlyDialogueCues(finalCues);
-        finalCues = applyBurmeseCaptionsOnlyPunctuation(finalCues, targetLanguage);
-      }
     }
-
-    // Mandatory Foreign-Script Leakage Auto-Repair for Translate Mode (eliminates half-Burmese / half-Chinese cues!)
-    if (isTranslateMode && !(isSttOnly && sttMode === 'transcribe') && finalCues.length > 0) {
-      const leakedIndices = findForeignScriptLeakedCueIndices(finalCues, targetLanguage);
-      if (leakedIndices.length > 0) {
-        onProgress(82, `Polishing ${leakedIndices.length} subtitle lines into pure ${targetLanguage.toUpperCase()}...`);
-        try {
-          const subsetToFix = leakedIndices.map((idx) => ({
-            ...finalCues[idx],
-            burmeseText: undefined
-          }));
-          const repairedSubset = await translateSubtitleCuesToLanguage(subsetToFix, targetLanguage, {
-            allowOwnerPool: !isFreeMode,
-            userGeminiApiKey: freeGeminiKey,
-            userGroqApiKey: freeGroqKey
-          });
-          for (let k = 0; k < leakedIndices.length; k++) {
-            const origIdx = leakedIndices[k];
-            const repairedText = String(repairedSubset[k]?.text || '').trim();
-            if (repairedText && doesTextMatchSubtitleLanguage(repairedText, targetLanguage)) {
-              finalCues[origIdx] = {
-                ...finalCues[origIdx],
-                text: repairedText,
-                burmeseText: targetLanguage === 'my' ? repairedText : finalCues[origIdx].burmeseText
-              };
-            }
-          }
-          if (isCaptionsOnlyMode && targetLanguage === 'my') {
-            finalCues = applyBurmeseCaptionsOnlyPunctuation(finalCues, 'my');
-          }
-        } catch (repairErr) {
-          console.warn('[Captions Auto-Repair] Failed to repair mixed-script cues:', repairErr);
-        }
-      }
-    }
-
-    // Tighten Captions-Only speech pause boundaries so Whisper & Gemini subtitles disappear cleanly
-    // between spoken turns instead of staying continuously stuck together across pauses.
-    if (isCaptionsOnlyMode && finalCues.length > 0) {
-      let fullSpeechIntervals: Array<{ startMs: number; endMs: number }> = [];
-      if (inputVideoPath && fs.existsSync(inputVideoPath)) {
-        try {
-          const silRes = await execFileAsync('ffmpeg', [
-            '-i',
-            inputVideoPath,
-            '-vn',
-            '-af',
-            'silencedetect=noise=-34dB:d=0.32',
-            '-f',
-            'null',
-            '-'
-          ]);
-          fullSpeechIntervals = parseFfmpegSilenceDetectToSpeechIntervals(
-            silRes?.stderr || '',
-            safeDuration
-          );
-        } catch {}
-      }
-      finalCues = tightenCaptionsOnlyCuePauses(finalCues, fullSpeechIntervals, safeDuration);
-    }
-
     finalCues = finalCues.map((c) => ({ ...c, burmeseText: c.burmeseText || c.text }));
     finalScriptText = finalCues.map((c) => c.burmeseText || c.text).join(' ');
 
     if (
-      effectiveServerSubtitleConfig?.subtitleLanguage &&
-      (effectiveServerSubtitleConfig.subtitleLanguage !== targetLanguage ||
-        needsSubtitleTranslation(finalCues, effectiveServerSubtitleConfig.subtitleLanguage))
+      subtitleConfig?.subtitleLanguage &&
+      (subtitleConfig.subtitleLanguage !== targetLanguage ||
+        needsSubtitleTranslation(finalCues, subtitleConfig.subtitleLanguage))
     ) {
-      onProgress(84, `Translating subtitles to ${effectiveServerSubtitleConfig.subtitleLanguage.toUpperCase()}...`);
-      finalCues = await translateSubtitleCuesToLanguage(finalCues, effectiveServerSubtitleConfig.subtitleLanguage, {
+      onProgress(84, `Translating subtitles to ${subtitleConfig.subtitleLanguage.toUpperCase()}...`);
+      finalCues = await translateSubtitleCuesToLanguage(finalCues, subtitleConfig.subtitleLanguage, {
         allowOwnerPool: !isFreeMode,
         userGeminiApiKey: freeGeminiKey,
         userGroqApiKey: freeGroqKey,
         sourceLanguage: targetLanguage
       });
-      if (isCaptionsOnlyMode && effectiveServerSubtitleConfig.subtitleLanguage === 'my') {
-        finalCues = applyBurmeseCaptionsOnlyPunctuation(finalCues, 'my');
-      }
     }
 
     let voiceoverWavPath: string | null = null;
@@ -6693,7 +6342,7 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       effects: effectiveServerEffects,
       blurEnabled,
       blurRegions,
-      subtitleConfig: effectiveServerSubtitleConfig,
+      subtitleConfig,
       editConfig: effectiveServerEditConfig,
       cues: finalCues
     });
@@ -6727,7 +6376,7 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
           Boolean(effectiveServerEffects.mirror),
           false,
           finalCues,
-          effectiveServerSubtitleConfig,
+          subtitleConfig,
           Boolean(blurEnabled),
           blurRegions,
           jobId,
@@ -6764,7 +6413,7 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
           outputVideoPath,
           safeDuration,
           finalCues,
-          effectiveServerSubtitleConfig,
+          subtitleConfig,
           Boolean(blurEnabled),
           blurRegions,
           Boolean(effectiveServerEffects.mirror),
@@ -6805,6 +6454,8 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
         job_id: jobId,
         duration_sec: safeDuration,
         title: finalTitle,
+        master_blueprint: finalMasterBlueprint,
+        narration_tone: toneDef.id,
         script_text: finalScriptText,
         system_prompt_used: systemInstruction,
         cues: finalCues,
@@ -8339,97 +7990,26 @@ Strict Video-Scan & Title Rules:
     return ytDlpInstallPromise;
   }
 
-  const RESOLVED_JOBS_TEMP_DIR = path.resolve(JOBS_TEMP_DIR);
-
-  function assertPathInsideTempDir(targetPath: string): string {
-    const resolved = path.resolve(targetPath);
-    if (
-      resolved !== RESOLVED_JOBS_TEMP_DIR &&
-      !resolved.startsWith(RESOLVED_JOBS_TEMP_DIR + path.sep)
-    ) {
-      throw new Error('Destination path escapes temp directory.');
-    }
-    return resolved;
-  }
-
-  async function assertPublicOutboundUrl(rawUrl: string): Promise<string> {
-    if (!isAllowedPublicVideoStreamUrl(rawUrl)) {
-      throw new Error('Outbound URL blocked by network safety policy.');
-    }
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    // Skip DNS lookup for literal public IPs (already checked by isAllowedPublicVideoStreamUrl)
-    const isIpLiteral = /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':');
-    if (!isIpLiteral) {
-      try {
-        const records = await dns.lookup(host, { all: true });
-        if (!records || records.length === 0) {
-          throw new Error('Could not resolve host address.');
-        }
-        for (const rec of records) {
-          if (isPrivateOrReservedIp(rec.address)) {
-            throw new Error('Resolved host points to a private or reserved IP address.');
-          }
-        }
-      } catch (dnsErr) {
-        if (dnsErr instanceof Error && dnsErr.message.includes('private or reserved')) {
-          throw dnsErr;
-        }
-        // Allow transient DNS errors to surface naturally at fetch time unless explicitly private
-      }
-    }
-    return parsed.toString();
-  }
-
   async function downloadStreamToFileWithLimit(
     streamUrl: string,
     destPath: string,
     referer?: string,
-    timeoutMs = 55_000,
-    customUserAgent?: string
+    timeoutMs = 55_000
   ): Promise<{ ok: boolean; contentType: string; bytes: number }> {
-    const safeDestPath = assertPathInsideTempDir(destPath);
-    let currentUrl = await assertPublicOutboundUrl(streamUrl);
-    const ua =
-      customUserAgent ||
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-
-    let resp: Response | null = null;
-    for (let hop = 0; hop < 6; hop++) {
-      currentUrl = await assertPublicOutboundUrl(currentUrl);
-      const attemptResp = await fetch(currentUrl, {
-        redirect: 'manual',
-        headers: {
-          'User-Agent': ua,
-          Accept: '*/*',
-          ...(referer ? { Referer: referer } : {})
-        },
-        signal: AbortSignal.timeout(timeoutMs)
-      });
-      const loc = attemptResp.headers.get('location');
-      if (attemptResp.status >= 300 && attemptResp.status < 400 && loc) {
-        try {
-          attemptResp.body?.cancel().catch(() => {});
-        } catch {}
-        currentUrl = new URL(loc, currentUrl).toString();
-        continue;
-      }
-      resp = attemptResp;
-      break;
-    }
-
-    if (!resp) {
-      return { ok: false, contentType: '', bytes: 0 };
-    }
+    const resp = await fetch(streamUrl, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        ...(referer ? { Referer: referer } : {})
+      },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
     const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
     if (!resp.ok || !resp.body) {
       return { ok: false, contentType, bytes: 0 };
     }
-    if (
-      contentType.includes('text/html') ||
-      contentType.includes('application/json') ||
-      contentType.includes('text/plain')
-    ) {
+    if (contentType.includes('text/html') || contentType.includes('application/json')) {
       return { ok: false, contentType, bytes: 0 };
     }
     const contentLen = Number(resp.headers.get('content-length') || 0);
@@ -8438,7 +8018,7 @@ Strict Video-Scan & Title Rules:
     }
 
     let written = 0;
-    const ws = fs.createWriteStream(safeDestPath);
+    const ws = fs.createWriteStream(destPath);
     try {
       const reader = resp.body.getReader();
       while (true) {
@@ -8486,7 +8066,6 @@ Strict Video-Scan & Title Rules:
       height: number;
       sizeBytes: number;
       platform: string;
-      watermarkFree?: boolean;
     };
     error?: string;
     errorEn?: string;
@@ -8548,14 +8127,12 @@ Strict Video-Scan & Title Rules:
   async function resolveUrlWithCookies(
     startUrl: string,
     userAgent: string,
-    maxHops = 6,
-    defaultReferer?: string
+    maxHops = 5
   ): Promise<{ finalUrl: string; html: string; cookieHeader: string }> {
-    let currentUrl = await assertPublicOutboundUrl(startUrl);
+    let currentUrl = startUrl;
     const cookies = new Map<string, string>();
     let lastHtml = '';
     for (let hop = 0; hop < maxHops; hop++) {
-      currentUrl = await assertPublicOutboundUrl(currentUrl);
       const cookieHeader = Array.from(cookies.entries())
         .map(([k, v]) => `${k}=${v}`)
         .join('; ');
@@ -8565,7 +8142,7 @@ Strict Video-Scan & Title Rules:
           'User-Agent': userAgent,
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
-          ...(defaultReferer ? { Referer: defaultReferer } : {}),
+          Referer: 'https://www.xiaohongshu.com/',
           ...(cookieHeader ? { Cookie: cookieHeader } : {})
         },
         signal: AbortSignal.timeout(15_000)
@@ -8585,9 +8162,6 @@ Strict Video-Scan & Title Rules:
       }
       const loc = resp.headers.get('location');
       if (resp.status >= 300 && resp.status < 400 && loc) {
-        try {
-          resp.body?.cancel().catch(() => {});
-        } catch {}
         currentUrl = new URL(loc, currentUrl).toString();
         continue;
       }
@@ -8621,14 +8195,9 @@ Strict Video-Scan & Title Rules:
     }
 
     const localUploadId = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const destPath = assertPathInsideTempDir(path.join(JOBS_TEMP_DIR, `${localUploadId}_upload.mp4`));
+    const destPath = path.join(JOBS_TEMP_DIR, `${localUploadId}_upload.mp4`);
     let resolvedTitle = '';
     let resolvedDuration = 0;
-
-    const desktopUa =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-    const mobileUa =
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
 
     const cleanupDest = () => {
       try {
@@ -8636,60 +8205,38 @@ Strict Video-Scan & Title Rules:
       } catch {}
     };
 
-    const finalizeFetchedVideo = async (
-      platformLabel: string,
-      fallbackTitle: string,
-      watermarkFree: boolean,
-      ensureH264 = false
-    ): Promise<{ ok: true; payload: NonNullable<UrlFetchJobState['result']> } | null> => {
-      if (!fs.existsSync(destPath)) return null;
-      if (ensureH264) {
-        await ensureBrowserCompatibleH264Mp4(destPath);
-      }
-      const meta = await probeVideoDimensions(destPath);
-      if (meta.durationSec > 0.4 && meta.width > 0 && meta.height > 0) {
-        const filename = buildSafeFetchedVideoFilename(
-          resolvedTitle || fallbackTitle,
-          platformLabel,
-          localUploadId
-        );
-        return {
-          ok: true,
-          payload: {
-            ok: true,
-            localUploadId,
-            videoUrl: `/api/recap/video/${localUploadId}_upload.mp4`,
-            filename,
-            title: resolvedTitle || fallbackTitle,
-            durationSec: Math.round(meta.durationSec || resolvedDuration || 15),
-            width: meta.width,
-            height: meta.height,
-            sizeBytes: fs.statSync(destPath).size,
-            platform: platformLabel,
-            watermarkFree
-          }
-        };
-      }
-      return null;
-    };
-
     try {
-      await assertPublicOutboundUrl(parsed.normalizedUrl);
-      onProgress(20, `Resolving ${parsed.platform.toUpperCase()} video link at VPS speed...`);
+      onProgress(20, `Resolving ${parsed.platform.toUpperCase()} video link...`);
 
       // Strategy 1: Direct MP4 / MOV / WEBM link
       if (parsed.platform === 'direct') {
         try {
-          onProgress(45, 'Downloading direct video file at VPS speed...');
+          onProgress(45, 'Downloading direct video file...');
           const dl = await downloadStreamToFileWithLimit(parsed.normalizedUrl, destPath);
-          if (dl.ok) {
-            const done = await finalizeFetchedVideo(
-              'direct',
-              parsed.normalizedUrl.split('/').pop() || 'Direct Video',
-              true,
-              true
-            );
-            if (done) return done;
+          if (dl.ok && fs.existsSync(destPath)) {
+            const meta = await probeVideoDimensions(destPath);
+            if (meta.durationSec > 0.4 && meta.width > 0 && meta.height > 0) {
+              const filename = buildSafeFetchedVideoFilename(
+                parsed.normalizedUrl.split('/').pop(),
+                'direct',
+                localUploadId
+              );
+              return {
+                ok: true,
+                payload: {
+                  ok: true,
+                  localUploadId,
+                  videoUrl: `/api/recap/video/${localUploadId}_upload.mp4`,
+                  filename,
+                  title: filename.replace(/\.mp4$/i, ''),
+                  durationSec: Math.round(meta.durationSec),
+                  width: meta.width,
+                  height: meta.height,
+                  sizeBytes: fs.statSync(destPath).size,
+                  platform: parsed.platform
+                }
+              };
+            }
           }
           cleanupDest();
         } catch {
@@ -8697,15 +8244,16 @@ Strict Video-Scan & Title Rules:
         }
       }
 
-      // Strategy 2: TikTok & Douyin Strictly Watermark-Free Resolver (TikWM API — hdplay & play ONLY, never wmplay)
+      // Strategy 2: TikTok & Douyin watermark-free resolver (TikWM API)
       if (parsed.platform === 'tiktok' || parsed.platform === 'douyin') {
         try {
-          onProgress(32, `Fetching watermark-free ${parsed.platform.toUpperCase()} stream...`);
+          onProgress(35, 'Fetching watermark-free TikTok/Douyin stream...');
           const tikwmResp = await fetch(
             `https://www.tikwm.com/api/?url=${encodeURIComponent(parsed.normalizedUrl)}&hd=1`,
             {
               headers: {
-                'User-Agent': desktopUa,
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                 Accept: 'application/json'
               },
               signal: AbortSignal.timeout(18_000)
@@ -8725,24 +8273,46 @@ Strict Video-Scan & Title Rules:
             if (tikwmData?.code === 0 && tikwmData.data) {
               resolvedTitle = String(tikwmData.data.title || '').trim();
               resolvedDuration = Number(tikwmData.data.duration || 0);
-              const candidateStreams = selectWatermarkFreeTikTokStreams(tikwmData.data);
+              const candidateStreams = [
+                tikwmData.data.hdplay,
+                tikwmData.data.play,
+                tikwmData.data.wmplay
+              ]
+                .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+                .map((u) => (u.startsWith('/') ? `https://www.tikwm.com${u}` : u));
 
               for (const streamUrl of candidateStreams) {
                 try {
-                  onProgress(58, `Downloading ${parsed.platform.toUpperCase()} HD MP4 (No Watermark)...`);
+                  onProgress(58, 'Downloading MP4 video...');
                   const dl = await downloadStreamToFileWithLimit(
                     streamUrl,
                     destPath,
                     'https://www.tikwm.com/'
                   );
-                  if (dl.ok) {
-                    const done = await finalizeFetchedVideo(
-                      parsed.platform,
-                      `${parsed.platform.toUpperCase()} Video`,
-                      true,
-                      parsed.platform === 'douyin'
-                    );
-                    if (done) return done;
+                  if (dl.ok && fs.existsSync(destPath)) {
+                    const meta = await probeVideoDimensions(destPath);
+                    if (meta.durationSec > 0.4 && meta.width > 0 && meta.height > 0) {
+                      const filename = buildSafeFetchedVideoFilename(
+                        resolvedTitle,
+                        parsed.platform,
+                        localUploadId
+                      );
+                      return {
+                        ok: true,
+                        payload: {
+                          ok: true,
+                          localUploadId,
+                          videoUrl: `/api/recap/video/${localUploadId}_upload.mp4`,
+                          filename,
+                          title: resolvedTitle || `${parsed.platform.toUpperCase()} Video`,
+                          durationSec: Math.round(meta.durationSec || resolvedDuration || 15),
+                          width: meta.width,
+                          height: meta.height,
+                          sizeBytes: fs.statSync(destPath).size,
+                          platform: parsed.platform
+                        }
+                      };
+                    }
                   }
                   cleanupDest();
                 } catch {
@@ -8756,250 +8326,89 @@ Strict Video-Scan & Title Rules:
         }
       }
 
-      // Strategy 2A: Dedicated Douyin Watermark-Free Direct Resolver (mobile share page /play/ rewrite)
-      if (parsed.platform === 'douyin') {
-        try {
-          onProgress(42, 'Resolving Douyin direct watermark-free stream...');
-          let awemeId = extractDouyinAwemeId(parsed.normalizedUrl);
-          const htmlCandidates: string[] = [];
-
-          if (!awemeId) {
-            try {
-              const hop = await resolveUrlWithCookies(parsed.normalizedUrl, mobileUa, 6);
-              awemeId = extractDouyinAwemeId(hop.finalUrl) || extractDouyinAwemeId(hop.html);
-              if (hop.html) htmlCandidates.push(hop.html);
-            } catch {}
-          }
-
-          if (awemeId) {
-            const sharePageUrl = `https://www.iesdouyin.com/share/video/${awemeId}/`;
-            try {
-              const shareHop = await resolveUrlWithCookies(
-                sharePageUrl,
-                mobileUa,
-                5,
-                'https://www.iesdouyin.com/'
-              );
-              if (shareHop.html) htmlCandidates.unshift(shareHop.html);
-            } catch {}
-          }
-
-          const douyinCleanUrls: string[] = [];
-          const seenDouyin = new Set<string>();
-          for (const htmlBody of htmlCandidates) {
-            const info = extractDouyinVideoInfoFromHtml(htmlBody);
-            if (!resolvedTitle && info.title) resolvedTitle = info.title;
-            if (!resolvedDuration && info.durationSec > 0) resolvedDuration = info.durationSec;
-            for (const u of info.videoUrls) {
-              if (!seenDouyin.has(u)) {
-                seenDouyin.add(u);
-                douyinCleanUrls.push(u);
-              }
-            }
-          }
-
-          for (const streamUrl of douyinCleanUrls) {
-            for (const ref of [undefined, 'https://www.iesdouyin.com/']) {
-              try {
-                onProgress(60, 'Downloading Douyin MP4 (No Watermark)...');
-                const dl = await downloadStreamToFileWithLimit(
-                  streamUrl,
-                  destPath,
-                  ref,
-                  55_000,
-                  mobileUa
-                );
-                if (dl.ok) {
-                  const done = await finalizeFetchedVideo(
-                    'douyin',
-                    'Douyin_NoWatermark',
-                    true,
-                    true
-                  );
-                  if (done) return done;
-                }
-                cleanupDest();
-              } catch {
-                cleanupDest();
-              }
-            }
-          }
-        } catch {
-          cleanupDest();
-        }
-      }
-
-      // Strategy 2B: RedNote (Xiaohongshu / xhslink.com / rednote.com) Strictly Watermark-Free Resolver
-      // Prioritizes raw `originVideoKey` (100% no-logo original file) across all xhscdn mirrors, trying NO Referer first.
+      // Strategy 2B: RedNote (Xiaohongshu / xhslink.com / rednote.com) Watermark-Free Resolver
       let redNoteResolvedUrl = '';
       if (parsed.platform === 'rednote') {
         try {
-          onProgress(32, 'Resolving RedNote (Xiaohongshu) original no-watermark video...');
+          onProgress(35, 'Resolving RedNote (Xiaohongshu) watermark-free video...');
+          const desktopUa =
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+          const mobileUa =
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+
+          const firstHop = await resolveUrlWithCookies(parsed.normalizedUrl, desktopUa);
+          redNoteResolvedUrl = normalizeRedNoteCanonicalUrl(firstHop.finalUrl || parsed.normalizedUrl);
 
           const htmlCandidates: string[] = [];
-          let foundOriginKey = false;
-          const collectRedNoteHtml = (htmlBody: string | undefined | null) => {
-            if (!htmlBody) return;
-            htmlCandidates.push(htmlBody);
-            const probe = extractRedNoteVideoInfoFromHtml(htmlBody);
-            if (probe.hasOriginVideoKey) foundOriginKey = true;
-          };
+          if (firstHop.html) htmlCandidates.push(firstHop.html);
 
-          // First follow short link (xhslink.com) with desktop & mobile UAs
-          try {
-            const firstHop = await resolveUrlWithCookies(
-              parsed.normalizedUrl,
-              desktopUa,
-              6,
-              'https://www.xiaohongshu.com/'
-            );
-            redNoteResolvedUrl = normalizeRedNoteCanonicalUrl(
-              firstHop.finalUrl || parsed.normalizedUrl
-            );
-            collectRedNoteHtml(firstHop.html);
-          } catch {}
-
-          const candidatePages = buildRedNoteCandidatePageUrls([
-            redNoteResolvedUrl,
-            parsed.normalizedUrl
-          ]);
-          const probedPages = new Set<string>();
-
-          // Keep probing `/discovery/item/<id>` and `/explore/<id>` with both Mobile & Desktop UAs until `originVideoKey` is found!
-          for (let idx = 0; idx < candidatePages.length; idx++) {
-            const pageUrl = candidatePages[idx];
-            if (foundOriginKey || probedPages.has(pageUrl)) continue;
-            probedPages.add(pageUrl);
-            for (const ua of [mobileUa, desktopUa]) {
-              if (foundOriginKey) break;
+          const altUrls = Array.from(
+            new Set([redNoteResolvedUrl, normalizeRedNoteCanonicalUrl(parsed.normalizedUrl)].filter(Boolean))
+          );
+          for (const pageUrl of altUrls) {
+            for (const ua of [desktopUa, mobileUa]) {
+              if (htmlCandidates.some((h) => extractRedNoteVideoInfoFromHtml(h).videoUrls.length > 0)) {
+                break;
+              }
               try {
-                const hopRes = await resolveUrlWithCookies(
-                  pageUrl,
-                  ua,
-                  6,
-                  'https://www.xiaohongshu.com/'
-                );
-                if (hopRes.finalUrl) {
-                  const canonicalHop = normalizeRedNoteCanonicalUrl(hopRes.finalUrl);
-                  if (!redNoteResolvedUrl || redNoteResolvedUrl.includes('xhslink.com')) {
-                    redNoteResolvedUrl = canonicalHop;
-                  }
-                  const extraPages = buildRedNoteCandidatePageUrls([canonicalHop]);
-                  for (const ep of extraPages) {
-                    if (!candidatePages.includes(ep) && candidatePages.length < 10) {
-                      candidatePages.push(ep);
-                    }
-                  }
+                const hopRes = await resolveUrlWithCookies(pageUrl, ua);
+                if (hopRes.finalUrl && !redNoteResolvedUrl) {
+                  redNoteResolvedUrl = normalizeRedNoteCanonicalUrl(hopRes.finalUrl);
                 }
-                collectRedNoteHtml(hopRes.html);
+                if (hopRes.html) htmlCandidates.push(hopRes.html);
               } catch {}
             }
           }
 
-          const originVideoUrls: string[] = [];
-          const fallbackStreamUrls: string[] = [];
-          const seenOrigin = new Set<string>();
-          const seenFallback = new Set<string>();
-
+          let extractedRedNote = { videoUrls: [] as string[], title: '', durationSec: 0 };
           for (const htmlBody of htmlCandidates) {
             const info = extractRedNoteVideoInfoFromHtml(htmlBody);
-            if (!resolvedTitle && info.title) resolvedTitle = info.title;
-            if (!resolvedDuration && info.durationSec > 0) resolvedDuration = info.durationSec;
-            for (const u of info.originVideoUrls) {
-              if (!seenOrigin.has(u)) {
-                seenOrigin.add(u);
-                originVideoUrls.push(u);
-              }
-            }
-            for (const u of info.fallbackStreamUrls) {
-              if (!seenOrigin.has(u) && !seenFallback.has(u)) {
-                seenFallback.add(u);
-                fallbackStreamUrls.push(u);
-              }
+            if (info.videoUrls.length > 0) {
+              extractedRedNote = info;
+              break;
             }
           }
 
-          // If HTML scraping did not surface `originVideoKey`, query yt-dlp JSON metadata to see if XHS exposed originVideoKey there!
-          if (originVideoUrls.length === 0) {
-            const ytDlpBinProbe = await resolveYtDlpBinaryPath();
-            if (ytDlpBinProbe) {
-              try {
-                const ytProbeUrl = await assertPublicOutboundUrl(
-                  normalizeRedNoteCanonicalUrl(redNoteResolvedUrl || parsed.normalizedUrl)
-                );
-                const { stdout: ytJsonRaw } = await execFileAsync(
-                  ytDlpBinProbe,
-                  [
-                    '--dump-single-json',
-                    '--no-warnings',
-                    '--no-playlist',
-                    '--add-header',
-                    'Referer:https://www.xiaohongshu.com/',
-                    '--',
-                    ytProbeUrl
-                  ],
-                  { timeout: 30_000, maxBuffer: 12 * 1024 * 1024 }
-                );
-                const jsonExtracted = extractRedNoteVideoInfoFromHtml(ytJsonRaw);
-                if (!resolvedTitle && jsonExtracted.title) resolvedTitle = jsonExtracted.title;
-                for (const u of jsonExtracted.originVideoUrls) {
-                  if (!seenOrigin.has(u)) {
-                    seenOrigin.add(u);
-                    originVideoUrls.push(u);
-                  }
-                }
-              } catch {}
-            }
-          }
+          if (extractedRedNote.title) resolvedTitle = extractedRedNote.title;
+          if (extractedRedNote.durationSec > 0) resolvedDuration = extractedRedNote.durationSec;
 
-          // Phase 1: Try TRUE watermark-free `originVideoKey` URLs FIRST — try WITHOUT Referer first (avoids xhscdn 403), then with Referer!
-          for (const streamUrl of originVideoUrls) {
-            for (const ref of [undefined, 'https://www.xiaohongshu.com/']) {
-              try {
-                onProgress(56, 'Downloading RedNote original MP4 (No Watermark)...');
-                const dl = await downloadStreamToFileWithLimit(
-                  streamUrl,
-                  destPath,
-                  ref,
-                  55_000,
-                  mobileUa
-                );
-                if (dl.ok) {
-                  const done = await finalizeFetchedVideo(
+          for (const streamUrl of extractedRedNote.videoUrls) {
+            try {
+              onProgress(58, 'Downloading RedNote MP4 (No Watermark)...');
+              const dl = await downloadStreamToFileWithLimit(
+                streamUrl,
+                destPath,
+                'https://www.xiaohongshu.com/'
+              );
+              if (dl.ok && fs.existsSync(destPath)) {
+                await ensureBrowserCompatibleH264Mp4(destPath);
+                const meta = await probeVideoDimensions(destPath);
+                if (meta.durationSec > 0.4 && meta.width > 0 && meta.height > 0) {
+                  const filename = buildSafeFetchedVideoFilename(
+                    resolvedTitle || 'RedNote_NoWatermark',
                     'rednote',
-                    'RedNote_NoWatermark',
-                    true,
-                    true
+                    localUploadId
                   );
-                  if (done) return done;
+                  return {
+                    ok: true,
+                    payload: {
+                      ok: true,
+                      localUploadId,
+                      videoUrl: `/api/recap/video/${localUploadId}_upload.mp4`,
+                      filename,
+                      title: resolvedTitle || 'RedNote Video',
+                      durationSec: Math.round(meta.durationSec || resolvedDuration || 15),
+                      width: meta.width,
+                      height: meta.height,
+                      sizeBytes: fs.statSync(destPath).size,
+                      platform: 'rednote'
+                    }
+                  };
                 }
-                cleanupDest();
-              } catch {
-                cleanupDest();
               }
-            }
-          }
-
-          // Phase 2: Only if ALL originVideoKey mirrors failed, try clean non-watermarked fallback streams
-          for (const streamUrl of fallbackStreamUrls) {
-            for (const ref of ['https://www.xiaohongshu.com/', undefined]) {
-              try {
-                onProgress(62, 'Downloading RedNote MP4 stream...');
-                const dl = await downloadStreamToFileWithLimit(
-                  streamUrl,
-                  destPath,
-                  ref,
-                  55_000,
-                  desktopUa
-                );
-                if (dl.ok) {
-                  const done = await finalizeFetchedVideo('rednote', 'RedNote Video', false, true);
-                  if (done) return done;
-                }
-                cleanupDest();
-              } catch {
-                cleanupDest();
-              }
+              cleanupDest();
+            } catch {
+              cleanupDest();
             }
           }
         } catch {
@@ -9007,78 +8416,16 @@ Strict Video-Scan & Title Rules:
         }
       }
 
-      // Strategy 3: Universal yt-dlp extractor (YouTube, Shorts, TikTok no-watermark fallback, Douyin/RedNote fallback, Facebook, Instagram)
-      onProgress(68, 'Extracting video stream at VPS speed...');
+      // Strategy 3: Universal yt-dlp extractor (YouTube, Shorts, TikTok, RedNote XiaoHongShu fallback, Facebook, Instagram, etc.)
+      onProgress(65, 'Extracting video stream with yt-dlp...');
       const ytDlpBin = await resolveYtDlpBinaryPath();
       if (ytDlpBin) {
         try {
-          const ytOutTemplate = assertPathInsideTempDir(
-            path.join(JOBS_TEMP_DIR, `${localUploadId}_ytdl.%(ext)s`)
-          );
-          const ytTargetUrl = await assertPublicOutboundUrl(
+          const ytOutTemplate = path.join(JOBS_TEMP_DIR, `${localUploadId}_ytdl.%(ext)s`);
+          const ytTargetUrl =
             parsed.platform === 'rednote'
               ? normalizeRedNoteCanonicalUrl(redNoteResolvedUrl || parsed.normalizedUrl)
-              : parsed.normalizedUrl
-          );
-
-          // For Douyin fallback: inspect yt-dlp JSON first and rewrite any /playwm/ URL to /play/ (watermark-free)
-          if (parsed.platform === 'douyin') {
-            try {
-              const { stdout: dyJsonRaw } = await execFileAsync(
-                ytDlpBin,
-                ['--dump-single-json', '--no-warnings', '--no-playlist', '--', ytTargetUrl],
-                { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 }
-              );
-              const dyParsed = JSON.parse(dyJsonRaw) as {
-                title?: string;
-                url?: string;
-                formats?: Array<{ url?: string; vcodec?: string; height?: number }>;
-              };
-              if (!resolvedTitle && dyParsed.title) resolvedTitle = String(dyParsed.title).trim();
-              const dyUrls = [
-                dyParsed.url,
-                ...(Array.isArray(dyParsed.formats)
-                  ? dyParsed.formats
-                      .filter((f) => f && f.vcodec && f.vcodec !== 'none' && f.url)
-                      .sort((a, b) => Number(b.height || 0) - Number(a.height || 0))
-                      .map((f) => f.url)
-                  : [])
-              ]
-                .map((u) => normalizeDouyinPlayUrlToNoWatermark(u))
-                .filter((u): u is string => Boolean(u));
-
-              for (const cleanUrl of Array.from(new Set(dyUrls))) {
-                try {
-                  const dl = await downloadStreamToFileWithLimit(
-                    cleanUrl,
-                    destPath,
-                    undefined,
-                    55_000,
-                    mobileUa
-                  );
-                  if (dl.ok) {
-                    const done = await finalizeFetchedVideo(
-                      'douyin',
-                      'Douyin_NoWatermark',
-                      true,
-                      true
-                    );
-                    if (done) return done;
-                  }
-                  cleanupDest();
-                } catch {
-                  cleanupDest();
-                }
-              }
-            } catch {}
-          }
-
-          // Exclude watermarked TikTok/Douyin format IDs when running yt-dlp
-          const ytFormatSelector =
-            parsed.platform === 'tiktok' || parsed.platform === 'douyin'
-              ? 'bv*[format_id!*=watermark][format_id!*=download_addr][ext=mp4][height<=1080]+ba[ext=m4a]/b[format_id!*=watermark][format_id!*=download_addr][ext=mp4]/bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b'
-              : 'bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b';
-
+              : parsed.normalizedUrl;
           const ytArgs = [
             '--no-playlist',
             '--no-warnings',
@@ -9088,14 +8435,13 @@ Strict Video-Scan & Title Rules:
               ? ['--add-header', 'Referer:https://www.xiaohongshu.com/']
               : []),
             '-f',
-            ytFormatSelector,
+            'bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b',
             '--merge-output-format',
             'mp4',
             '--ffmpeg-location',
             '/usr/bin/ffmpeg',
             '-o',
             ytOutTemplate,
-            '--',
             ytTargetUrl
           ];
           await execFileAsync(ytDlpBin, ytArgs, { timeout: 85_000, maxBuffer: 10 * 1024 * 1024 });
@@ -9111,20 +8457,7 @@ Strict Video-Scan & Title Rules:
             if (!matchedFile.endsWith('.mp4')) {
               await execFileAsync(
                 'ffmpeg',
-                [
-                  '-y',
-                  '-i',
-                  matchedFile,
-                  '-c:v',
-                  'libx264',
-                  '-preset',
-                  'veryfast',
-                  '-c:a',
-                  'aac',
-                  '-movflags',
-                  '+faststart',
-                  destPath
-                ],
+                ['-y', '-i', matchedFile, '-c:v', 'libx264', '-preset', 'veryfast', '-c:a', 'aac', '-movflags', '+faststart', destPath],
                 { timeout: 60_000 }
               );
               try {
@@ -9134,13 +8467,30 @@ Strict Video-Scan & Title Rules:
               fs.renameSync(matchedFile, destPath);
             }
           }
-          const done = await finalizeFetchedVideo(
-            parsed.platform,
-            `${parsed.platform.toUpperCase()} Video`,
-            parsed.platform === 'tiktok',
-            parsed.platform === 'rednote' || parsed.platform === 'douyin'
-          );
-          if (done) return done;
+          if (fs.existsSync(destPath)) {
+            if (parsed.platform === 'rednote') {
+              await ensureBrowserCompatibleH264Mp4(destPath);
+            }
+            const meta = await probeVideoDimensions(destPath);
+            if (meta.durationSec > 0.4 && meta.width > 0 && meta.height > 0) {
+              const filename = buildSafeFetchedVideoFilename(resolvedTitle, parsed.platform, localUploadId);
+              return {
+                ok: true,
+                payload: {
+                  ok: true,
+                  localUploadId,
+                  videoUrl: `/api/recap/video/${localUploadId}_upload.mp4`,
+                  filename,
+                  title: resolvedTitle || `${parsed.platform.toUpperCase()} Video`,
+                  durationSec: Math.round(meta.durationSec),
+                  width: meta.width,
+                  height: meta.height,
+                  sizeBytes: fs.statSync(destPath).size,
+                  platform: parsed.platform
+                }
+              };
+            }
+          }
           cleanupDest();
         } catch (ytErr) {
           console.warn('[URL Fetch yt-dlp error]:', ytErr instanceof Error ? ytErr.message : ytErr);
@@ -13635,6 +12985,86 @@ Strict Video-Scan & Title Rules:
       res.status(502).send(`Firebase Auth Proxy Error: ${String(proxyErr)}`);
     }
   });
+
+  // Isolated Pro Director Flow routes (additive only; zero changes to existing routes)
+  app.use(
+    '/api/original-recap',
+    createOriginalRecapRouter({
+      resolveAuthenticatedUser: (req) => resolveAuthenticatedUser(req),
+      synthesizeEdgeNeuralMp3: (text, edgeVoiceName) =>
+        synthesizeEdgeNeuralMp3(text, edgeVoiceName, '+8%', '+0Hz'),
+      downloadR2VideoToLocal: async (r2ObjectKey, destPath) => {
+        const cfg = loadR2Config();
+        if (!cfg) return false;
+        return await downloadR2ObjectToFile(cfg, r2ObjectKey, destPath);
+      },
+      authorizeCreditRun: (req, { durationSec, voiceId }) => {
+        const authUser = resolveAuthenticatedUser(req);
+        if (!authUser) {
+          return {
+            ok: false,
+            status: 401,
+            error: 'Credit Mode အသုံးပြုရန် အကောင့်ဝင်ရောက်ပေးပါ (Sign in required).'
+          };
+        }
+        const banRec = isUserBanned(authUser.email, authUser.userId);
+        if (banRec) {
+          return {
+            ok: false,
+            status: 403,
+            error:
+              'ဤ Gmail အကောင့်ကို Admin မှ အပြီးပိတ်ပင်ထားပါသည် (Account Permanently Banned)။'
+          };
+        }
+        const voiceGender = resolveOriginalRecapVoiceSpec(voiceId, 'Burmese').voiceGender;
+        const requiredCredits = calculateCreditCost(durationSec, false, { voiceGender });
+        const balSnap = getEffectiveUserBalance(authUser.userId, authUser.email);
+        if (balSnap.credits < requiredCredits) {
+          return {
+            ok: false,
+            status: 402,
+            requiredCredits,
+            currentCredits: balSnap.credits,
+            error: `Credit မလုံလောက်ပါ (${requiredCredits} Credits လိုအပ်ပြီး လက်ကျန် ${balSnap.credits} Credits ဖြစ်ပါသည်)။ Wallet တွင် Credit ဖြည့်သွင်းပါ။`
+          };
+        }
+        const suppressTelegram =
+          isSyntheticTestUser(authUser.userId, authUser.email) ||
+          req.headers['x-test-suppress-telegram'] === '1';
+        return {
+          ok: true,
+          userId: authUser.userId,
+          email: authUser.email,
+          name: authUser.name,
+          requiredCredits,
+          currentCredits: balSnap.credits,
+          suppressTelegram
+        };
+      },
+      chargeCreditRun: ({ userId, email, name, durationSec, voiceId, suppressTelegram }) => {
+        const voiceGender = resolveOriginalRecapVoiceSpec(voiceId, 'Burmese').voiceGender;
+        const finalCost = Math.max(1, calculateCreditCost(durationSec, false, { voiceGender }));
+        const deductionRes = chargeUserCreditsForGeneration(userId, email, finalCost);
+        const usageAfter = recordUserPaidUsage(userId);
+        if (!suppressTelegram) {
+          notifyCreditModeVideoGenerated({
+            userId,
+            email,
+            name,
+            creditsDeducted: deductionRes.deducted,
+            remainingCredits: deductionRes.remainingCredits,
+            durationSec,
+            modeLabel: 'Pro Director Flow (Credit)',
+            usage: usageAfter
+          }).catch(() => {});
+        }
+        return {
+          deducted: deductionRes.deducted,
+          remainingCredits: deductionRes.remainingCredits
+        };
+      }
+    })
+  );
 
   // Ensure unknown /api/* routes (including missing video/audio assets) always return JSON 404, never SPA index.html
   app.all('/api/*', (_req, res) => {

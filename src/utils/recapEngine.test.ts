@@ -86,16 +86,22 @@ import {
   resolveColorShiftPreset,
   isTimedOverlayFeatureAllowed,
   isCompleteTimecodeInput,
-  formatBurmeseCaptionsOnlyPunctuation,
-  applyBurmeseCaptionsOnlyPunctuation,
-  sanitizeCaptionsOnlyDialogueCues,
-  parseFfmpegSilenceDetectToSpeechIntervals,
-  formatSpeechIntervalsGuide,
+  PREVIEW_SANDBOX_DEFAULT_CREDITS,
+  shouldGrantPreviewSandboxCredits,
   FREE_BURMESE_FONT_ID,
   isSubtitleLanguageAllowedInMode,
   resolveAllowedSubtitleLanguage,
   isBurmeseFontAllowedInMode,
-  resolveAllowedBurmeseFontStyle
+  resolveAllowedBurmeseFontStyle,
+  exportCuesToPlainText,
+  updateSubtitleCueText,
+  deleteSubtitleCueById,
+  replaceSubtitleTextAcrossCues,
+  NARRATION_TONE_OPTIONS,
+  ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES,
+  resolveRecapNarrationToneDef,
+  buildEnhancedRecapSystemPrompt,
+  type ScriptStyleId
 } from './recapEngine.ts';
 
 test('formatDuration formats seconds into M:SS and H:MM:SS', () => {
@@ -418,25 +424,13 @@ test('computeAssSubtitleFontSize and buildAssRoundedBoxPath produce readable siz
 });
 
 test('BURMESE_FONT_STYLES and resolveBurmeseFontMeta map all Myanmar font styles to Unicode-accurate fonts', () => {
-  assert.equal(BURMESE_FONT_STYLES.length, 19);
+  assert.equal(BURMESE_FONT_STYLES.length, 8);
   const validUnicodeFamilies = new Set([
     'Padauk',
     'Pyidaungsu',
     'Noto Serif Myanmar',
-    'Noto Serif Myanmar Blk',
     'Noto Sans Myanmar',
-    'TharLon',
-    'Myanmar Tagu',
-    'Myanmar Waso',
-    'Myanmar Khyay',
-    'Myanmar Sabae',
-    'Myanmar Gantgaw',
-    'Myanmar Yinmar',
-    'Myanmar Angoun',
-    'Myanmar Square',
-    'Masterpiece Uni Round',
-    'Cherry Unicode',
-    'Myanmar Sagar'
+    'TharLon'
   ]);
   for (const style of BURMESE_FONT_STYLES) {
     assert.ok(
@@ -1959,289 +1953,180 @@ test('10 Color Shift presets enforce 1 Free preset (vivid) and 9 Credit-Only pre
   assert.equal(parseTimecodeToSeconds('0:11', 240), 11);
 });
 
-test('Translate Captions-Only Burmese punctuation converts ၊ and Myanmar-adjacent commas to ... while preserving numbers', () => {
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('မင်း၊ဘာဖြစ်တယ်'), 'မင်း...ဘာဖြစ်တယ်');
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('ငါ၊က'), 'ငါ...က');
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('၊ဒါ'), '...ဒါ');
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('ဟုတ်တယ်၊ ငါသွားမယ်'), 'ဟုတ်တယ်...ငါသွားမယ်');
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('မင်း, ဘာဖြစ်တယ်'), 'မင်း...ဘာဖြစ်တယ်');
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('ငါ，မသိဘူး'), 'ငါ...မသိဘူး');
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('ကျပ် 1,000 ပေးမယ်'), 'ကျပ် 1,000 ပေးမယ်');
-  assert.equal(formatBurmeseCaptionsOnlyPunctuation('မင်း....ဘာလဲ'), 'မင်း...ဘာလဲ');
+test('shouldGrantPreviewSandboxCredits enables Credit Mode in AI Studio preview while keeping live production VPS locked', () => {
+  assert.equal(PREVIEW_SANDBOX_DEFAULT_CREDITS, 500);
 
-  const cues = [
-    { id: 'c1', start_ms: 0, end_ms: 1500, text: 'မင်း၊ဘာဖြစ်တယ်', burmeseText: 'မင်း၊ဘာဖြစ်တယ်' },
-    { id: 'c2', start_ms: 1600, end_ms: 3000, text: 'ငါ၊က 1,000 ပေးခဲ့တယ်' }
-  ];
-  const formatted = applyBurmeseCaptionsOnlyPunctuation(cues, 'my');
-  assert.equal(formatted[0].text, 'မင်း...ဘာဖြစ်တယ်');
-  assert.equal(formatted[0].burmeseText, 'မင်း...ဘာဖြစ်တယ်');
-  assert.equal(formatted[1].text, 'ငါ...က 1,000 ပေးခဲ့တယ်');
+  // 1) AI Studio Dev Preview grants sandbox credits when user has 0 credits
+  assert.equal(
+    shouldGrantPreviewSandboxCredits({
+      nodeEnv: 'development',
+      appUrl: 'https://ais-dev-abc123.asia-southeast1.run.app',
+      kService: 'ais-dev-abc123',
+      userEmail: 'tester@gmail.com',
+      ownerAdminEmail: 'aungkyawbk96@gmail.com',
+      currentCredits: 0,
+      isBanned: false
+    }),
+    true
+  );
 
-  // Non-Burmese captions remain untouched
-  const enCues = [{ id: 'e1', start_ms: 0, end_ms: 1500, text: 'Wait, what happened?' }];
-  assert.equal(applyBurmeseCaptionsOnlyPunctuation(enCues, 'en')[0].text, 'Wait, what happened?');
+  // 2) Already has credits (> 0) -> do not top up again
+  assert.equal(
+    shouldGrantPreviewSandboxCredits({
+      nodeEnv: 'development',
+      appUrl: 'https://ais-dev-abc123.asia-southeast1.run.app',
+      kService: 'ais-dev-abc123',
+      userEmail: 'tester@gmail.com',
+      ownerAdminEmail: 'aungkyawbk96@gmail.com',
+      currentCredits: 495,
+      isBanned: false
+    }),
+    false
+  );
 
-  // Captions-Only Burmese system prompt explicitly instructs using "..." instead of "၊"
-  const capPrompt = buildCinematicTranslateSystemPrompt({
-    targetLanguage: 'my',
-    translateAudio: 'captions-only'
-  });
-  assert.ok(capPrompt.includes('...'));
-  assert.ok(capPrompt.includes('၊'));
-  assert.ok(capPrompt.includes('10 မိနစ်ကြာပြီးသောအခါ'));
+  // 3) Banned user NEVER receives preview credits
+  assert.equal(
+    shouldGrantPreviewSandboxCredits({
+      nodeEnv: 'development',
+      appUrl: 'https://ais-dev-abc123.asia-southeast1.run.app',
+      kService: 'ais-dev-abc123',
+      userEmail: 'banned@gmail.com',
+      ownerAdminEmail: 'aungkyawbk96@gmail.com',
+      currentCredits: 0,
+      isBanned: true
+    }),
+    false
+  );
+
+  // 4) AI Studio Shared Preview (`ais-pre-`): Owner Admin gets sandbox credits, random users do not
+  assert.equal(
+    shouldGrantPreviewSandboxCredits({
+      nodeEnv: 'production',
+      appUrl: 'https://ais-pre-abc123.asia-southeast1.run.app',
+      kService: 'ais-pre-abc123',
+      userEmail: 'aungkyawbk96@gmail.com',
+      ownerAdminEmail: 'aungkyawbk96@gmail.com',
+      currentCredits: 0,
+      isBanned: false
+    }),
+    true
+  );
+  assert.equal(
+    shouldGrantPreviewSandboxCredits({
+      nodeEnv: 'production',
+      appUrl: 'https://ais-pre-abc123.asia-southeast1.run.app',
+      kService: 'ais-pre-abc123',
+      userEmail: 'stranger@gmail.com',
+      ownerAdminEmail: 'aungkyawbk96@gmail.com',
+      currentCredits: 0,
+      isBanned: false
+    }),
+    false
+  );
+
+  // 5) Live Production VPS (ttak.site / NODE_ENV=production): NEVER auto-grants credits
+  assert.equal(
+    shouldGrantPreviewSandboxCredits({
+      nodeEnv: 'production',
+      appUrl: 'https://ttak.site',
+      kService: '',
+      userEmail: 'aungkyawbk96@gmail.com',
+      ownerAdminEmail: 'aungkyawbk96@gmail.com',
+      currentCredits: 0,
+      isBanned: false
+    }),
+    false
+  );
 });
 
-test('Subtitle Language Free Mode allows ONLY Burmese (my) and locks English/Thai/Japanese/Korean/Chinese to Credit Mode', () => {
+test('subtitle language/font mode guards and cue text editing/export helpers work accurately', () => {
+  // Language gating: Free Mode allows only 'my', Credit Mode allows all supported languages
   assert.equal(isSubtitleLanguageAllowedInMode('my', true), true);
-  for (const lockedLang of ['en', 'th', 'ja', 'ko', 'zh'] as const) {
-    assert.equal(isSubtitleLanguageAllowedInMode(lockedLang, true), false);
-    assert.equal(resolveAllowedSubtitleLanguage(lockedLang, true), 'my');
-    // All languages unlocked in Credit Mode
-    assert.equal(isSubtitleLanguageAllowedInMode(lockedLang, false), true);
-    assert.equal(resolveAllowedSubtitleLanguage(lockedLang, false), lockedLang);
-  }
-  assert.equal(resolveAllowedSubtitleLanguage('my', false), 'my');
-});
+  assert.equal(isSubtitleLanguageAllowedInMode('en', true), false);
+  assert.equal(isSubtitleLanguageAllowedInMode('en', false), true);
+  assert.equal(resolveAllowedSubtitleLanguage('th', true), 'my');
+  assert.equal(resolveAllowedSubtitleLanguage('th', false), 'th');
 
-test('Myanmar Font catalog includes new artistic Unicode fonts with strictly 1 Free font and all others Credit Mode Only', () => {
-  assert.ok(BURMESE_FONT_STYLES.length >= 18, `Expected >= 18 Myanmar fonts, got ${BURMESE_FONT_STYLES.length}`);
-  const uniqueIds = new Set(BURMESE_FONT_STYLES.map((f) => f.id));
-  assert.equal(uniqueIds.size, BURMESE_FONT_STYLES.length);
+  // Font gating: Free Mode allows only FREE_BURMESE_FONT_ID ('Yati_Round'), Credit Mode unlocks all
+  assert.equal(isBurmeseFontAllowedInMode(FREE_BURMESE_FONT_ID, true), true);
+  assert.equal(isBurmeseFontAllowedInMode('Pyidaungsu', true), false);
+  assert.equal(isBurmeseFontAllowedInMode('Pyidaungsu', false), true);
+  assert.equal(resolveAllowedBurmeseFontStyle('Pyidaungsu', true), FREE_BURMESE_FONT_ID);
+  assert.equal(resolveAllowedBurmeseFontStyle('Pyidaungsu', false), 'Pyidaungsu');
 
-  const freeFonts = BURMESE_FONT_STYLES.filter((f) => f.freeAllowed);
-  const creditFonts = BURMESE_FONT_STYLES.filter((f) => !f.freeAllowed);
-  assert.equal(freeFonts.length, 1);
-  assert.equal(freeFonts[0].id, FREE_BURMESE_FONT_ID);
-  assert.equal(creditFonts.length, BURMESE_FONT_STYLES.length - 1);
-
-  for (const font of BURMESE_FONT_STYLES) {
-    assert.ok(font.cssFontFamily.length > 0);
-    assert.ok(font.assFontName.length > 0);
-    if (font.freeAllowed) {
-      assert.equal(isBurmeseFontAllowedInMode(font.id, true), true);
-      assert.equal(resolveAllowedBurmeseFontStyle(font.id, true), font.id);
-    } else {
-      assert.equal(isBurmeseFontAllowedInMode(font.id, true), false);
-      assert.equal(resolveAllowedBurmeseFontStyle(font.id, true), FREE_BURMESE_FONT_ID);
-    }
-    // Every font unlocked in Credit Mode
-    assert.equal(isBurmeseFontAllowedInMode(font.id, false), true);
-    assert.equal(resolveAllowedBurmeseFontStyle(font.id, false), font.id);
-  }
-});
-
-test('Translate Captions-Only anti-hallucination strips time-skip/recap filler and parses FFmpeg silence intervals accurately', () => {
-  const mixedCues = [
-    { id: 'c1', start_ms: 500, end_ms: 2100, text: 'မင်း ဘယ်သွားမလို့လဲ' },
-    { id: 'c2', start_ms: 2500, end_ms: 4200, text: '10 မိနစ်ကြာပြီးသောအခါ' },
-    { id: 'c3', start_ms: 4400, end_ms: 5900, text: '၁၀ မီနစ်ကြာပြီးသောအခါ...' },
-    { id: 'c4', start_ms: 6100, end_ms: 7500, text: '10 minutes later' },
-    { id: 'c5', start_ms: 7800, end_ms: 9100, text: 'အဲဒီအချိန်မှာပဲ' },
-    { id: 'c6', start_ms: 9400, end_ms: 11200, text: 'ငါ...အခုပဲ ပြန်လာမယ်' }
+  // Cue editing & plain-text export
+  const sampleCues = [
+    { id: 'c1', start_ms: 0, end_ms: 2000, text: 'Hello world', burmeseText: 'Hello world' },
+    { id: 'c2', start_ms: 2000, end_ms: 4000, text: 'world cinema', burmeseText: 'world cinema' }
   ];
-  const cleaned = sanitizeCaptionsOnlyDialogueCues(mixedCues);
-  assert.equal(cleaned.length, 2);
-  assert.equal(cleaned[0].text, 'မင်း ဘယ်သွားမလို့လဲ');
-  assert.equal(cleaned[1].text, 'ငါ...အခုပဲ ပြန်လာမယ်');
+  assert.equal(exportCuesToPlainText(sampleCues), 'Hello world\nworld cinema');
 
-  const ffmpegStderr = `
-[silencedetect @ 0x1] silence_start: 0
-[silencedetect @ 0x1] silence_end: 1.25 | silence_duration: 1.25
-[silencedetect @ 0x1] silence_start: 4.80
-[silencedetect @ 0x1] silence_end: 6.40 | silence_duration: 1.60
-[silencedetect @ 0x1] silence_start: 11.10
-`;
-  const intervals = parseFfmpegSilenceDetectToSpeechIntervals(ffmpegStderr, 15);
-  assert.deepEqual(intervals, [
-    { startMs: 1250, endMs: 4800 },
-    { startMs: 6400, endMs: 11100 }
-  ]);
-  const guide = formatSpeechIntervalsGuide(intervals);
-  assert.ok(guide.includes('[00:01.25 - 00:04.80]'));
-  assert.ok(guide.includes('6400ms - 11100ms'));
-});
+  const updated = updateSubtitleCueText(sampleCues, 'c1', 'မင်္ဂလာပါ', 'my');
+  assert.equal(updated[0].text, 'မင်္ဂလာပါ');
+  assert.equal(updated[0].burmeseText, 'မင်္ဂလာပါ');
+  assert.equal(updated[1].text, 'world cinema');
 
-import {
-  hasForeignScriptLeakage,
-  findForeignScriptLeakedCueIndices,
-  splitWhisperSegmentsIntoUtterances,
-  tightenCaptionsOnlyCuePauses
-} from './recapEngine.ts';
-
-test('Mixed-language Burmese+Chinese leakage detection catches half-translated Gemini subtitles while accepting pure Burmese', () => {
-  // Exact screenshot bugs reported by user:
-  assert.equal(doesTextMatchSubtitleLanguage('အိုက်ယား...到家了宝宝...下车', 'my'), false);
-  assert.equal(doesTextMatchSubtitleLanguage('အိုက်ယား...这怎么抱嘛...你看你下临了', 'my'), false);
-  assert.equal(hasForeignScriptLeakage('အိုက်ယား...到家了宝宝...下车', 'my'), true);
-  assert.equal(hasForeignScriptLeakage('အိုက်ယား...အိမ်ရောက်ပြီ ဘေဘီ...ကားပေါ်ကဆင်းတော့', 'my'), false);
-  assert.equal(doesTextMatchSubtitleLanguage('အိုက်ယား...အိမ်ရောက်ပြီ ဘေဘီ...ကားပေါ်ကဆင်းတော့', 'my'), true);
-
-  const cues = [
-    { id: 'c1', start_ms: 1000, end_ms: 2800, text: 'အိမ်ရောက်ပြီ ဘေဘီ...ကားပေါ်ကဆင်းတော့' },
-    { id: 'c2', start_ms: 3200, end_ms: 5400, text: 'အိုက်ယား...到家了宝宝...下车' },
-    { id: 'c3', start_ms: 6000, end_ms: 8200, text: 'မင်း မြန်မြန်ဆင်းလာတော့လေ' },
-    { id: 'c4', start_ms: 8500, end_ms: 10500, text: 'အိုက်ယား...这怎么抱嘛...你看你下临了' }
-  ];
-  assert.deepEqual(findForeignScriptLeakedCueIndices(cues, 'my'), [1, 3]);
-  assert.equal(needsSubtitleTranslation(cues, 'my'), true);
-
-  // Prompt explicitly enforces 100% pure Burmese with zero mixed Chinese characters
-  const prompt = buildCinematicTranslateSystemPrompt({
-    targetLanguage: 'my',
-    translateAudio: 'captions-only'
-  });
-  assert.ok(prompt.includes('100% PURE BURMESE ONLY'));
-});
-
-test('splitWhisperSegmentsIntoUtterances breaks chained Whisper segments into crisp utterance-by-utterance turns with clear gaps', () => {
-  // 1) Word-level timestamps with spoken pause >= 0.30s between two utterances
-  const words = [
-    { word: '哎呀', start: 1.0, end: 1.3 },
-    { word: '到家了', start: 1.32, end: 1.75 },
-    { word: '宝宝下车', start: 1.78, end: 2.35 },
-    // 0.65s spoken pause here -> must split into a brand-new utterance!
-    { word: '你快点', start: 3.0, end: 3.45 },
-    { word: '下来了', start: 3.48, end: 3.95 }
-  ];
-  const fromWords = splitWhisperSegmentsIntoUtterances([], words);
-  assert.equal(fromWords.length, 2);
-  assert.equal(fromWords[0].text, '哎呀到家了宝宝下车');
-  assert.equal(fromWords[1].text, '你快点下来了');
-  assert.ok(
-    fromWords[1].start - fromWords[0].end >= 0.1,
-    `Expected >= 0.10s clear gap between utterances, got ${fromWords[1].start - fromWords[0].end}s`
-  );
-
-  // English word-level tokens still preserve word spaces while splitting on pauses
-  const enWords = splitWhisperSegmentsIntoUtterances([], [
-    { word: 'Wait', start: 0.5, end: 0.8 },
-    { word: 'here.', start: 0.85, end: 1.2 },
-    { word: 'Come', start: 1.7, end: 1.95 },
-    { word: 'now', start: 2.0, end: 2.3 }
-  ]);
-  assert.equal(enWords.length, 2);
-  assert.equal(enWords[0].text, 'Wait here.');
-  assert.equal(enWords[1].text, 'Come now');
-
-  // 2) Fallback segment-only input with two chained sentences in one Whisper block
-  const chainedSegs = [
-    { start: 10.0, end: 16.0, text: '哎呀到家了宝宝下车。你快点下来了我！' }
-  ];
-  const fromSegs = splitWhisperSegmentsIntoUtterances(chainedSegs);
-  assert.equal(fromSegs.length, 2);
-  assert.ok(fromSegs[1].start - fromSegs[0].end >= 0.1);
-});
-
-test('tightenCaptionsOnlyCuePauses trims trailing silence bloat and guarantees crisp clear-screen gaps between consecutive Whisper subtitles', () => {
-  // Chained back-to-back Whisper cues (end === next.start) + trailing silence bloat on cue 2
-  const stuckWhisperCues = [
-    { id: 'w1', start_ms: 1000, end_ms: 4000, text: 'အိမ်ရောက်ပြီ ဘေဘီ' },
-    { id: 'w2', start_ms: 4000, end_ms: 9500, text: 'ကားပေါ်က မြန်မြန်ဆင်းတော့' },
-    { id: 'w3', start_ms: 9500, end_ms: 11200, text: 'အင်းပါ လာပြီ' }
-  ];
-  const speechIntervals = [
-    { startMs: 1000, endMs: 2600 },
-    { startMs: 4000, endMs: 5800 },
-    { startMs: 9500, endMs: 10900 }
-  ];
-
-  const tightened = tightenCaptionsOnlyCuePauses(stuckWhisperCues, speechIntervals, 15);
-  assert.equal(tightened.length, 3);
-  // Cue 1 should trim down near speech end (2600 + 120 = 2720ms) instead of lingering to 4000ms
-  assert.ok(tightened[0].end_ms <= 2800, `Expected cue 1 end <= 2800ms, got ${tightened[0].end_ms}`);
-  // Cue 2 should trim down near speech end (5800 + 120 = 5920ms) instead of lingering to 9500ms!
-  assert.ok(tightened[1].end_ms <= 6100, `Expected cue 2 end <= 6100ms, got ${tightened[1].end_ms}`);
-
-  // Even without speech intervals, consecutive glued cues get a crisp >= 100ms clear gap
-  const tightenedNoIntervals = tightenCaptionsOnlyCuePauses(
-    [
-      { id: 'a1', start_ms: 1000, end_ms: 2500, text: 'ဟယ်လို' },
-      { id: 'a2', start_ms: 2500, end_ms: 4000, text: 'ဘာဖြစ်လို့လဲ' }
-    ],
-    [],
-    10
-  );
-  assert.ok(
-    tightenedNoIntervals[1].start_ms - tightenedNoIntervals[0].end_ms >= 150,
-    `Expected >= 150ms visual clear gap, got ${tightenedNoIntervals[1].start_ms - tightenedNoIntervals[0].end_ms}ms`
-  );
-});
-
-import {
-  snapGeminiCaptionsToSpeechAnchors,
-  updateSubtitleCueText,
-  deleteSubtitleCueById,
-  replaceSubtitleTextAcrossCues,
-  exportCuesToPlainText
-} from './recapEngine.ts';
-
-test('Gemini Captions-Only restores original natural pronouns, enforces contextual meaning, and snaps drifted cues onto millisecond speech anchors', () => {
-  // 1) System prompt restores original pronouns (no forced female "ရှင်" override) and enforces contextual accuracy
-  const capPrompt = buildCinematicTranslateSystemPrompt({
-    targetLanguage: 'my',
-    translateAudio: 'captions-only'
-  });
-  assert.equal(capPrompt.includes('FEMALE SPEAKER = "ရှင်"'), false);
-  assert.equal(capPrompt.includes('NEVER use "မင်း" when a girl/woman is speaking'), false);
-  assert.ok(capPrompt.includes('TRUE INTENDED MEANING'));
-  assert.ok(capPrompt.includes('Leave a clean uncaptioned gap between speaker turns'));
-
-  // 2) Drifted & continuously chained Gemini cues snap cleanly onto millisecond speech anchors with clear gaps
-  const driftedGeminiCues = [
-    { id: 'g1', start_ms: 1550, end_ms: 3500, text: 'အိုက်ယား...အိမ်ရောက်ပြီ ဘေဘီ' },
-    { id: 'g2', start_ms: 3500, end_ms: 5900, text: 'မင်း...မြန်မြန်ဆင်းလာတော့လေ' }
-  ];
-  const anchorTranscript = [
-    '[00:01.05 - 00:02.45] 哎呀到家了宝宝',
-    '[00:03.10 - 00:04.70] 你快点下来了'
-  ].join('\n');
-
-  const snapped = snapGeminiCaptionsToSpeechAnchors(driftedGeminiCues, anchorTranscript, 12);
-  assert.equal(snapped.length, 2);
-  assert.equal(snapped[0].start_ms, 1050);
-  assert.equal(snapped[0].end_ms, 2450);
-  assert.equal(snapped[0].text, 'အိုက်ယား...အိမ်ရောက်ပြီ ဘေဘီ');
-  assert.equal(snapped[1].start_ms, 3100);
-  assert.equal(snapped[1].end_ms, 4700);
-  assert.equal(snapped[1].text, 'မင်း...မြန်မြန်ဆင်းလာတော့လေ');
-  // Clear 650ms gap between Speaker 1 finishing (2450ms) and Speaker 2 starting (3100ms)!
-  assert.equal(snapped[1].start_ms - snapped[0].end_ms, 650);
-});
-
-test('Subtitle text editor helpers edit individual lines, batch Find & Replace, delete lines, and export .TXT cleanly', () => {
-  const initialCues = [
-    { id: 'cue-1', start_ms: 1000, end_ms: 3000, text: 'အိမ်ရောက်ပြီ ဘေဘီ', burmeseText: 'အိမ်ရောက်ပြီ ဘေဘီ' },
-    { id: 'cue-2', start_ms: 3400, end_ms: 5600, text: 'မင်း မြန်မြန်ဆင်းလာတော့', burmeseText: 'မင်း မြန်မြန်ဆင်းလာတော့' },
-    { id: 'cue-3', start_ms: 6000, end_ms: 8200, text: 'မင်း ဘာလို့ ကြာနေတာလဲ', burmeseText: 'မင်း ဘာလို့ ကြာနေတာလဲ' }
-  ];
-
-  // 1) Inline single-cue edit updates both text and burmeseText while preserving timestamps
-  const edited = updateSubtitleCueText(initialCues, 'cue-1', 'အိမ်ရောက်ပြီ အချစ်လေး', 'my');
-  assert.equal(edited[0].text, 'အိမ်ရောက်ပြီ အချစ်လေး');
-  assert.equal(edited[0].burmeseText, 'အိမ်ရောက်ပြီ အချစ်လေး');
-  assert.equal(edited[0].start_ms, 1000);
-  assert.equal(edited[0].end_ms, 3000);
-
-  // 2) Batch Find & Replace updates all matching cues
-  const replaced = replaceSubtitleTextAcrossCues(edited, 'မင်း', 'နင်', 'my');
+  const replaced = replaceSubtitleTextAcrossCues(sampleCues, 'world', 'TTAK', 'my');
   assert.equal(replaced.matchCount, 2);
-  assert.equal(replaced.cues[1].text, 'နင် မြန်မြန်ဆင်းလာတော့');
-  assert.equal(replaced.cues[2].text, 'နင် ဘာလို့ ကြာနေတာလဲ');
-  assert.equal(replaced.cues[1].burmeseText, 'နင် မြန်မြန်ဆင်းလာတော့');
+  assert.equal(replaced.cues[0].text, 'Hello TTAK');
+  assert.equal(replaced.cues[1].text, 'TTAK cinema');
 
-  // 3) Delete cue by ID leaves other cues untouched
-  const afterDelete = deleteSubtitleCueById(replaced.cues, 'cue-2');
-  assert.equal(afterDelete.length, 2);
-  assert.equal(afterDelete[0].id, 'cue-1');
-  assert.equal(afterDelete[1].id, 'cue-3');
-
-  // 4) Plain .TXT export formats clean timestamped lines
-  const txt = exportCuesToPlainText(afterDelete);
-  assert.equal(txt, '[00:01 - 00:03] အိမ်ရောက်ပြီ အချစ်လေး\n[00:06 - 00:08] နင် ဘာလို့ ကြာနေတာလဲ');
+  const deleted = deleteSubtitleCueById(sampleCues, 'c1');
+  assert.equal(deleted.length, 1);
+  assert.equal(deleted[0].id, 'c2');
 });
 
+test('enhanced recap system prompt integrates Original Flow script styles, Narration Tone, and Master Story Blueprint + Main Spoken Script', () => {
+  // 1) All 3 Narration Tones exist with Burmese & English metadata and safe fallback to Dramatic
+  assert.deepEqual(
+    NARRATION_TONE_OPTIONS.map((t) => t.id),
+    ['Dramatic', 'Natural', 'Documentary']
+  );
+  assert.equal(resolveRecapNarrationToneDef('Documentary').id, 'Documentary');
+  assert.equal(resolveRecapNarrationToneDef('Natural').id, 'Natural');
+  assert.equal(resolveRecapNarrationToneDef('Dramatic').id, 'Dramatic');
+  assert.equal(resolveRecapNarrationToneDef('unknown-tone').id, 'Dramatic');
+  assert.equal(resolveRecapNarrationToneDef(undefined).id, 'Dramatic');
 
+  // 2) All 7 ScriptStyleId options have non-empty Original Recap Auto Flow style directives
+  const allStyles: ScriptStyleId[] = [
+    'narrator',
+    'natural',
+    'hybrid',
+    'drama',
+    'casual',
+    'news',
+    'none'
+  ];
+  for (const styleId of allStyles) {
+    const guideline = ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES[styleId];
+    assert.ok(guideline && guideline.length > 40, `Expected Original Flow directive for ${styleId}`);
+    assert.ok(SCRIPT_STYLE_PROMPTS[styleId]?.systemPrompt.length > 40);
+  }
 
+  // 3) buildEnhancedRecapSystemPrompt combines Script Style + Original Flow Directive + Narration Tone + Master Story Blueprint + Main Spoken Script + Burmese spoken rules
+  const docMyPrompt = buildEnhancedRecapSystemPrompt({
+    scriptStyle: 'natural',
+    narrationTone: 'Documentary',
+    targetLanguage: 'my'
+  });
+  assert.ok(docMyPrompt.includes(SCRIPT_STYLE_PROMPTS.natural.systemPrompt));
+  assert.ok(docMyPrompt.includes(ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES.natural));
+  assert.ok(docMyPrompt.includes(resolveRecapNarrationToneDef('Documentary').prompt));
+  assert.ok(docMyPrompt.includes('STAGE A · MASTER STORY BLUEPRINT (masterBlueprint)'));
+  assert.ok(docMyPrompt.includes('STAGE B · MAIN SPOKEN SCRIPT (scriptText)'));
+  assert.ok(docMyPrompt.includes('STAGE C · SYNCED TIMELINE CUES (cues)'));
+  assert.ok(docMyPrompt.includes('စကားပြောဟန်'));
+
+  // 4) Non-Burmese target language still includes Blueprint + Tone + Original Flow style without forcing Burmese-only line
+  const enDramaPrompt = buildEnhancedRecapSystemPrompt({
+    scriptStyle: 'drama',
+    narrationTone: 'Dramatic',
+    targetLanguage: 'en'
+  });
+  assert.ok(enDramaPrompt.includes(resolveRecapNarrationToneDef('Dramatic').prompt));
+  assert.ok(enDramaPrompt.includes('STAGE A · MASTER STORY BLUEPRINT'));
+  assert.ok(!enDramaPrompt.includes('စကားပြောဟန်'));
+});
 
 

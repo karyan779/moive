@@ -27,10 +27,14 @@ import {
   Upload,
   Film,
   ShieldCheck,
-  Edit3
+  Edit3,
+  Copy,
+  Layers
 } from 'lucide-react';
 import {
   SCRIPT_STYLE_PROMPTS,
+  NARRATION_TONE_OPTIONS,
+  buildEnhancedRecapSystemPrompt,
   TARGET_LANGUAGES,
   VOICE_OPTIONS,
   UI_TRANSLATIONS,
@@ -73,6 +77,7 @@ import {
   type TranslateAudioMode,
   type VoiceGender,
   type ScriptStyleId,
+  type RecapNarrationToneId,
   type AspectRatioMode,
   type TargetLanguageCode,
   type BlurStyleMode,
@@ -90,6 +95,11 @@ import {
 import { playUiSound } from '../utils/soundEffects';
 import { uploadVideoDirect } from '../utils/r2ClientUpload';
 import { downloadVerifiedMp4File } from '../utils/mp4Download';
+import {
+  clearPersistedRecapStudioJob,
+  loadPersistedRecapStudioJob,
+  savePersistedRecapStudioJob
+} from '../utils/recapJobPersistence';
 import {
   CanvasVideoEditor,
   type DemoScenePreset
@@ -425,9 +435,13 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
   // Settings Inspector State
   const [mode, setMode] = useState<RecapMode>('recap');
   const [translateAudio, setTranslateAudio] = useState<TranslateAudioMode>('dub');
-  const [translationEngine, setTranslationEngine] = useState<'gemini' | 'whisper'>('gemini');
   const [voiceGender, setVoiceGender] = useState<VoiceGender>('male');
   const [scriptStyle, setScriptStyle] = useState<ScriptStyleId>('narrator');
+  const [narrationTone, setNarrationTone] = useState<RecapNarrationToneId>('Dramatic');
+  const [masterBlueprint, setMasterBlueprint] = useState<string>('');
+  const [mainSpokenScript, setMainSpokenScript] = useState<string>('');
+  const [isBlueprintModalOpen, setIsBlueprintModalOpen] = useState<boolean>(false);
+  const [copiedBlueprintField, setCopiedBlueprintField] = useState<'blueprint' | 'script' | null>(null);
   const [isScriptStyleMenuOpen, setIsScriptStyleMenuOpen] = useState<boolean>(false);
   const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>('original');
   const [targetLanguage, setTargetLanguage] = useState<TargetLanguageCode>('my');
@@ -649,6 +663,182 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
   const [studioErrorMsg, setStudioErrorMsg] = useState<string | null>(null);
   const studioErrorRef = useRef<HTMLDivElement | null>(null);
   const [isDownloadingMp3, setIsDownloadingMp3] = useState<boolean>(false);
+
+  // Resume an in-progress server recap job automatically if the browser reloaded mid-run
+  useEffect(() => {
+    const saved = loadPersistedRecapStudioJob(isFreeTier);
+    if (!saved || isGenerating) return;
+
+    let cancelled = false;
+    setIsGenerating(true);
+    setHasLoadedVideo(true);
+    setIsDone(false);
+    setStudioErrorMsg(null);
+    setOriginalFilename(saved.originalFilename);
+    setVideoTitle(saved.videoTitle);
+    setAspectRatio(saved.aspectRatio);
+    setTargetLanguage(saved.targetLanguage);
+    setVoiceGender(saved.voiceGender);
+    setScriptStyle(saved.scriptStyle);
+    if (saved.narrationTone === 'Documentary' || saved.narrationTone === 'Natural' || saved.narrationTone === 'Dramatic') {
+      setNarrationTone(saved.narrationTone);
+    }
+    setRenderProgress(45);
+    setRenderMessage(
+      uiLang === 'my'
+        ? 'Reload ဖြစ်သွားသဖြင့် Recap ကို ဆက်လက်ချိတ်ဆက်နေသည်...'
+        : 'Reconnecting to in-progress recap...'
+    );
+
+    const resumePolling = async () => {
+      const deadline = Date.now() + 12 * 60 * 1000;
+      let errCount = 0;
+      while (!cancelled && Date.now() < deadline) {
+        try {
+          const stResp = await fetch(`/api/recap/job-status/${encodeURIComponent(saved.jobId)}`, {
+            cache: 'no-store',
+            signal: AbortSignal.timeout(12000)
+          });
+          if (stResp.status === 404) {
+            clearPersistedRecapStudioJob(isFreeTier);
+            if (!cancelled) {
+              setIsGenerating(false);
+              setRenderMessage('');
+            }
+            return;
+          }
+          const stText = await stResp.text();
+          let stData: any = null;
+          if (stText && !stText.trim().startsWith('<')) {
+            try {
+              stData = JSON.parse(stText);
+            } catch {}
+          }
+          if (!stData) {
+            errCount++;
+            if (errCount >= 12) break;
+            await new Promise((r) => setTimeout(r, computeNextPollDelayMs(errCount)));
+            continue;
+          }
+          errCount = 0;
+          if (cancelled) return;
+
+          if (typeof stData.progress === 'number') {
+            setRenderProgress((prev) => Math.max(prev, Math.min(98, stData.progress)));
+          }
+          if (stData.stage_message) {
+            setRenderMessage(sanitizeRecapProgressMessage(String(stData.stage_message)));
+          }
+
+          if (stData.status === 'done' && stData.result) {
+            clearPersistedRecapStudioJob(isFreeTier);
+            const data = stData.result;
+            const generatedCues: SubtitleCue[] = data.cues || [];
+            const authoritativeDur = Math.round(
+              resolveEffectiveVideoDurationSec(Number(data.duration_sec), saved.durationSec, generatedCues)
+            );
+            setVideoDuration(authoritativeDur);
+            setCues(generatedCues);
+            setMasterBlueprint(typeof data.master_blueprint === 'string' ? data.master_blueprint : '');
+            setMainSpokenScript(
+              typeof data.script_text === 'string' && data.script_text.trim()
+                ? data.script_text.trim()
+                : generatedCues.map((c) => c.text).join(' ')
+            );
+            setAudioBase64(data.audio_base64);
+            setLastJobId(data.job_id || saved.jobId);
+            setVoiceoverMp3Url(data.voiceover_mp3_url || null);
+            const finalVideoUrl = data.dubbed_video_url || '';
+            if (finalVideoUrl) {
+              setDubbedVideoUrl(finalVideoUrl);
+              setVideoFileUrl(data.preview_video_url || finalVideoUrl);
+              setHasMuxedAudio(true);
+            } else {
+              setHasMuxedAudio(false);
+            }
+            setRenderProgress(100);
+            setRenderMessage('Done!');
+            setIsDone(true);
+            setIsGenerating(false);
+
+            const resumedJob: RecapJobRecord = {
+              id: `sw-job-${Date.now()}`,
+              ulid: `${isFreeTier ? 'free' : 'pro'}_${Date.now()}`,
+              original_filename: saved.originalFilename || 'Video Recap.mp4',
+              title: data.title || saved.videoTitle || saved.originalFilename || 'Video Recap',
+              sourceUrl: saved.sourceUrl,
+              createdAt: 'Just now',
+              durationSec: authoritativeDur,
+              resolution: saved.effects?.outputHD ? '1080p' : '720p',
+              mode: saved.mode,
+              translateAudio: saved.translateAudio,
+              isSttOnly: false,
+              sttMode: 'translate',
+              scriptStyle: saved.scriptStyle,
+              narrationTone: saved.narrationTone,
+              targetLanguage: saved.targetLanguage,
+              voiceGender: saved.voiceGender,
+              aspectRatio: saved.aspectRatio,
+              status: 'done',
+              videoUrl: finalVideoUrl,
+              audioBase64: data.audio_base64,
+              scriptText: data.script_text || generatedCues.map((c) => c.text).join(' '),
+              masterBlueprint: typeof data.master_blueprint === 'string' ? data.master_blueprint : '',
+              systemPromptUsed:
+                saved.mode === 'translate'
+                  ? buildCinematicTranslateSystemPrompt({
+                      targetLanguage: saved.targetLanguage,
+                      translateAudio: saved.translateAudio || 'dub'
+                    })
+                  : buildEnhancedRecapSystemPrompt({
+                      scriptStyle: saved.scriptStyle,
+                      narrationTone: saved.narrationTone,
+                      targetLanguage: saved.targetLanguage
+                    }),
+              cues: generatedCues,
+              highlightClips: data.highlight_clips || [],
+              blurRegions: saved.blurRegions || [],
+              blurStyle: saved.blurStyle || 'frosted',
+              subtitleConfig: saved.subtitleConfig || subtitleConfig,
+              effects: saved.effects || effects,
+              editConfig: saved.editConfig || editConfig,
+              autoFlowLogs: []
+            };
+            playUiSound('success');
+            onSaveJob(resumedJob, 0, {
+              serverDeducted: Boolean(data.server_deducted),
+              remainingCredits:
+                typeof data.remaining_credits === 'number' ? data.remaining_credits : undefined
+            });
+            return;
+          }
+
+          if (stData.status === 'error' || stData.ok === false) {
+            clearPersistedRecapStudioJob(isFreeTier);
+            setStudioErrorMsg(
+              (uiLang === 'my' ? stData.error : stData.error_en || stData.error) ||
+                stData.error ||
+                'Recap generation failed'
+            );
+            setIsGenerating(false);
+            return;
+          }
+        } catch {
+          errCount++;
+          if (errCount >= 12) break;
+        }
+        await new Promise((r) => setTimeout(r, computeNextPollDelayMs(errCount)));
+      }
+      if (!cancelled) {
+        setIsGenerating(false);
+      }
+    };
+
+    void resumePolling();
+    return () => {
+      cancelled = true;
+    };
+  }, [isFreeTier]);
   const [isSubtitleEditorOpen, setIsSubtitleEditorOpen] = useState<boolean>(false);
 
   // AI Voice Preview State (Listen to Thiha / Nilar / Pro Voices before generating video)
@@ -958,8 +1148,10 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
     setVideoDuration(job.durationSec);
     setMode(job.mode);
     setTranslateAudio(job.translateAudio || 'dub');
-    setTranslationEngine(job.captionsEngine || (job.isSttOnly ? 'whisper' : 'gemini'));
     setScriptStyle(job.scriptStyle);
+    setNarrationTone(job.narrationTone || 'Dramatic');
+    setMasterBlueprint(job.masterBlueprint || '');
+    setMainSpokenScript(job.scriptText || (job.cues || []).map((c) => c.text).join(' '));
     setTargetLanguage(job.targetLanguage);
     setVoiceGender(
       isFreeTier && !isVoiceAllowedInMode(job.voiceGender, true) ? 'male' : job.voiceGender
@@ -1096,17 +1288,16 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
         durationSec: safeDur,
         mode,
         translateAudio,
-        captionsEngine:
-          mode === 'translate' && translateAudio === 'captions-only' ? translationEngine : undefined,
         isSttOnly: false,
         sttMode: 'translate',
         scriptStyle,
+        narrationTone,
         targetLanguage,
         voiceGender,
         customPrompt:
           mode === 'translate'
             ? buildCinematicTranslateSystemPrompt({ targetLanguage, translateAudio })
-            : SCRIPT_STYLE_PROMPTS[scriptStyle].systemPrompt,
+            : buildEnhancedRecapSystemPrompt({ scriptStyle, narrationTone, targetLanguage }),
         title: videoTitle || originalFilename,
         r2ObjectKey: r2ObjectKeyPayload,
         localUploadId: localUploadIdPayload,
@@ -1153,6 +1344,27 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
 
         if (data.ok && data.async && data.job_id) {
           const pollJobId = String(data.job_id);
+          savePersistedRecapStudioJob(isFreeTier, {
+            jobId: pollJobId,
+            startedAt: Date.now(),
+            isFreeTier,
+            originalFilename: originalFilename || 'Video Recap.mp4',
+            videoTitle: videoTitle || originalFilename || 'Video Recap',
+            sourceUrl: sourceUrlInput || undefined,
+            durationSec: safeDur,
+            mode,
+            translateAudio: mode === 'translate' ? translateAudio : undefined,
+            scriptStyle,
+            narrationTone,
+            targetLanguage,
+            voiceGender,
+            aspectRatio,
+            blurRegions,
+            blurStyle,
+            subtitleConfig: effectiveSubtitleConfig,
+            effects: effectiveEffects,
+            editConfig: effectiveEditConfig
+          });
           const pollDeadline = Date.now() + 12 * 60 * 1000;
           let finalPayload: any = null;
           let consecutivePollErrors = 0;
@@ -1267,6 +1479,12 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
       );
       setVideoDuration(authoritativeDur);
       setCues(generatedCues);
+      setMasterBlueprint(typeof data.master_blueprint === 'string' ? data.master_blueprint : '');
+      setMainSpokenScript(
+        typeof data.script_text === 'string' && data.script_text.trim()
+          ? data.script_text.trim()
+          : generatedCues.map((c) => c.text).join(' ')
+      );
       setAudioBase64(data.audio_base64);
       setLastJobId(data.job_id || null);
       setVoiceoverMp3Url(data.voiceover_mp3_url || null);
@@ -1309,22 +1527,22 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
         resolution: effects.outputHD ? '1080p' : '720p',
         mode,
         translateAudio: mode === 'translate' ? translateAudio : undefined,
-        captionsEngine:
-          mode === 'translate' && translateAudio === 'captions-only' ? translationEngine : undefined,
         isSttOnly: false,
         sttMode: 'translate',
         scriptStyle,
+        narrationTone,
         targetLanguage,
         voiceGender,
         aspectRatio,
         status: 'done',
         videoUrl: finalVideoUrl,
         audioBase64: data.audio_base64,
-        scriptText: data.script_text || '',
+        scriptText: data.script_text || generatedCues.map((c) => c.text).join(' '),
+        masterBlueprint: typeof data.master_blueprint === 'string' ? data.master_blueprint : '',
         systemPromptUsed:
           mode === 'translate'
             ? buildCinematicTranslateSystemPrompt({ targetLanguage, translateAudio })
-            : SCRIPT_STYLE_PROMPTS[scriptStyle].systemPrompt,
+            : buildEnhancedRecapSystemPrompt({ scriptStyle, narrationTone, targetLanguage }),
         cues: generatedCues,
         highlightClips: data.highlight_clips || [],
         blurRegions,
@@ -1354,6 +1572,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
       }, 60);
       console.error('[RecapStudio] Render failed:', err);
     } finally {
+      clearPersistedRecapStudioJob(isFreeTier);
       setIsGenerating(false);
     }
   };
@@ -2241,30 +2460,6 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                           }}
                         />
                       </div>
-                      {translateAudio === 'captions-only' && (
-                        <div className="flex flex-col gap-1.5 border-t border-stone-200/70 pt-3 dark:border-slate-800">
-                          <DottedTooltipLabel
-                            label="Captions Engine"
-                            tooltip="Whisper locks subtitles 1:1 to exact speech timestamps before translating. Gemini listens directly to audio & on-screen subtitles without Whisper."
-                          />
-                          <SlidingPillToggle
-                            options={[
-                              { value: 'whisper', label: 'Whisper' },
-                              { value: 'gemini', label: 'Gemini' }
-                            ]}
-                            value={translationEngine}
-                            onChange={(val) => {
-                              playUiSound('select');
-                              setTranslationEngine(val);
-                            }}
-                          />
-                          <p className="text-[11px] leading-snug text-stone-500 dark:text-slate-400">
-                            {translationEngine === 'whisper'
-                              ? 'Whisper: Exact speech-timestamp 1:1 lock + Burmese translation'
-                              : 'Gemini: Direct audio + on-screen subtitle translation (no Whisper)'}
-                          </p>
-                        </div>
-                      )}
                     </>
                   )}
 
@@ -2532,6 +2727,58 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                             {SCRIPT_STYLE_PROMPTS[scriptStyle].descriptionMy}
                           </p>
                         )}
+
+                        {/* Narration Tone Selector (from Original Recap Auto Flow) */}
+                        <div className="mt-2.5 flex flex-col gap-1.5 border-t border-stone-200/70 pt-3 dark:border-slate-800/80">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-stone-700 dark:text-slate-200">
+                              {uiLang === 'my' ? 'Narration Tone (ပြောပြမယ့်လေသံ)' : 'Narration Tone'}
+                            </span>
+                            <span className="rounded bg-teal-500/12 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                              Blueprint + Script
+                            </span>
+                          </div>
+                          <div
+                            role="radiogroup"
+                            aria-label="Narration Tone"
+                            data-testid="narration-tone-group"
+                            className="grid grid-cols-3 gap-1.5"
+                          >
+                            {NARRATION_TONE_OPTIONS.map((tone) => {
+                              const active = narrationTone === tone.id;
+                              return (
+                                <button
+                                  key={tone.id}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={active}
+                                  data-testid={`narration-tone-${tone.id.toLowerCase()}`}
+                                  onClick={() => {
+                                    playUiSound('select');
+                                    setNarrationTone(tone.id);
+                                  }}
+                                  className={`flex min-h-[38px] cursor-pointer flex-col items-center justify-center rounded-xl border px-2 py-1.5 text-center transition-all ${
+                                    active
+                                      ? 'border-amber-500 bg-amber-500/15 text-amber-800 shadow-2xs dark:border-amber-400 dark:bg-amber-500/18 dark:text-amber-300'
+                                      : 'border-stone-200/90 bg-white text-stone-600 hover:border-amber-400/60 dark:border-slate-700/80 dark:bg-[#151C26] dark:text-slate-300'
+                                  }`}
+                                >
+                                  <span className="text-[11px] font-bold leading-tight">
+                                    {tone.labelEn}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-stone-500 dark:text-slate-400">
+                            {
+                              (
+                                NARRATION_TONE_OPTIONS.find((t) => t.id === narrationTone) ||
+                                NARRATION_TONE_OPTIONS[0]
+                              ).descriptionMy
+                            }
+                          </p>
+                        </div>
                       </div>
                     ) : (
                       <div
@@ -3929,6 +4176,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
               onToggleOverlayEditMode={setIsOverlayEditMode}
               onRemoveVideo={() => {
                 playUiSound('close');
+                clearPersistedRecapStudioJob(isFreeTier);
                 uploadedFileRef.current = null;
                 setLoadedLocalUploadId(null);
                 setUrlLoadError(null);
@@ -4115,6 +4363,21 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                         <span>{uiLang === 'my' ? 'စာတန်းပြင်' : 'Edit Text'}</span>
                       </button>
 
+                      {mode === 'recap' && (
+                        <button
+                          type="button"
+                          data-testid="open-blueprint-script-btn"
+                          onClick={() => {
+                            playUiSound('tap');
+                            setIsBlueprintModalOpen(true);
+                          }}
+                          className="inline-flex h-10 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-teal-500/40 bg-teal-500/12 px-3.5 text-xs font-semibold text-teal-700 shadow-2xs transition-all hover:bg-teal-500/20 active:scale-95 dark:border-teal-500/40 dark:bg-teal-500/15 dark:text-teal-300 dark:hover:bg-teal-500/25"
+                        >
+                          <Layers className="size-3.5" />
+                          <span>{uiLang === 'my' ? 'ဇာတ်ညွှန်း & Script' : 'Blueprint & Script'}</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={handleDownloadSrt}
@@ -4270,6 +4533,20 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     <Edit3 className="size-3" />
                     <span>{uiLang === 'my' ? 'စာတန်းပြင်' : 'Edit Text'}</span>
                   </button>
+                  {mode === 'recap' && (
+                    <button
+                      type="button"
+                      data-testid="mobile-open-blueprint-script-btn"
+                      onClick={() => {
+                        playUiSound('tap');
+                        setIsBlueprintModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-teal-500/40 bg-teal-500/12 px-2 py-0.5 text-xs font-semibold text-teal-700 dark:text-teal-300 cursor-pointer"
+                    >
+                      <Layers className="size-3" />
+                      <span>{uiLang === 'my' ? 'ဇာတ်ညွှန်း' : 'Blueprint'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleDownloadSrt}
@@ -4919,6 +5196,122 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
         onDownloadSrt={handleDownloadSrt}
         onDownloadTxt={handleDownloadTxt}
       />
+
+      {/* Master Story Blueprint & Main Spoken Script Modal */}
+      {isBlueprintModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Master Story Blueprint and Main Spoken Script"
+          data-testid="blueprint-script-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+          onClick={() => setIsBlueprintModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#0D1117]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="flex size-8 items-center justify-center rounded-lg bg-teal-500/15 text-teal-600 dark:text-teal-400">
+                  <Layers className="size-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-stone-900 dark:text-white">
+                    {uiLang === 'my'
+                      ? 'Master Story Blueprint (ဇာတ်ညွှန်းအနှစ်ချုပ်) & Main Script'
+                      : 'Master Story Blueprint & Main Spoken Script'}
+                  </h3>
+                  <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                    {SCRIPT_STYLE_PROMPTS[scriptStyle]?.labelEn} · Tone: {narrationTone}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close blueprint modal"
+                onClick={() => setIsBlueprintModalOpen(false)}
+                className="flex size-8 cursor-pointer items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5">
+              {/* Master Story Blueprint */}
+              <div className="rounded-xl border border-teal-500/25 bg-teal-500/[0.04] p-4 dark:bg-teal-500/[0.06]">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                    {uiLang === 'my'
+                      ? '1. Master Story Blueprint (ဇာတ်ညွှန်းအနှစ်ချုပ်)'
+                      : '1. Master Story Blueprint'}
+                  </span>
+                  {masterBlueprint && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(masterBlueprint);
+                          setCopiedBlueprintField('blueprint');
+                          setTimeout(() => setCopiedBlueprintField(null), 1800);
+                        } catch {}
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-teal-500/30 bg-white px-2.5 py-1 text-[11px] font-semibold text-teal-700 hover:bg-teal-50 dark:bg-[#131922] dark:text-teal-300 dark:hover:bg-slate-800"
+                    >
+                      {copiedBlueprintField === 'blueprint' ? (
+                        <Check className="size-3" />
+                      ) : (
+                        <Copy className="size-3" />
+                      )}
+                      <span>{copiedBlueprintField === 'blueprint' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  )}
+                </div>
+                <p className="whitespace-pre-wrap text-xs leading-relaxed text-stone-800 dark:text-slate-200">
+                  {masterBlueprint ||
+                    (uiLang === 'my'
+                      ? 'အခုထုတ်ထားတဲ့ Recap ဗီဒီယိုအတွက် ဇာတ်ညွှန်းအနှစ်ချုပ်ကို နောက်တစ်ကြိမ် Generate လုပ်တဲ့အခါ အလိုအလျောက် ဖန်တီးပြပေးပါမယ်။'
+                      : 'Master Story Blueprint will populate automatically on newly generated recaps.')}
+                </p>
+              </div>
+
+              {/* Main Spoken Script */}
+              <div className="rounded-xl border border-stone-200 bg-stone-50/80 p-4 dark:border-slate-800 dark:bg-[#131922]">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                    {uiLang === 'my'
+                      ? '2. Main Spoken Script (အသံထွက် ဇာတ်ညွှန်းအပြည့်အစုံ)'
+                      : '2. Main Spoken Script'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const textToCopy =
+                        mainSpokenScript || cues.map((c) => c.text).join(' ');
+                      try {
+                        await navigator.clipboard.writeText(textToCopy);
+                        setCopiedBlueprintField('script');
+                        setTimeout(() => setCopiedBlueprintField(null), 1800);
+                      } catch {}
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100 dark:border-slate-700 dark:bg-[#1A2230] dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    {copiedBlueprintField === 'script' ? (
+                      <Check className="size-3" />
+                    ) : (
+                      <Copy className="size-3" />
+                    )}
+                    <span>{copiedBlueprintField === 'script' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <p className="whitespace-pre-wrap text-xs leading-relaxed text-stone-800 dark:text-slate-200">
+                  {mainSpokenScript || cues.map((c) => c.text).join(' ')}
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

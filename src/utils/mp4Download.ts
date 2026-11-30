@@ -30,6 +30,17 @@ function triggerAnchorBlobDownload(blobUrl: string, downloadFilename: string): v
   document.body.removeChild(a);
 }
 
+export function appendMp4DownloadQuery(targetUrl: string, downloadFilename: string): string {
+  const isLocalVideoStream =
+    targetUrl.startsWith('/api/recap/video/') ||
+    targetUrl.startsWith('/api/original-recap/video/');
+  if (!isLocalVideoStream || targetUrl.includes('dl=1')) {
+    return targetUrl;
+  }
+  const sep = targetUrl.includes('?') ? '&' : '?';
+  return `${targetUrl}${sep}dl=1&name=${encodeURIComponent(downloadFilename)}`;
+}
+
 /**
  * Triggers a guaranteed `.mp4` download across Android Chrome, iOS Safari, and Desktop browsers:
  * 1. If a server jobId is available in R2 mode, resolves `/api/recap/:jobId/download/video`
@@ -66,7 +77,10 @@ export async function downloadVerifiedMp4File(opts: VerifiedMp4DownloadOptions):
     return true;
   }
 
-  const effectiveJobId = jobId || extractJobIdFromVideoUrl(videoUrl);
+  const isOriginalRecapStream = videoUrl.startsWith('/api/original-recap/video/');
+  const effectiveJobId = isOriginalRecapStream
+    ? null
+    : jobId || extractJobIdFromVideoUrl(videoUrl);
   let targetUrl = videoUrl;
 
   // Step 1: Try StreamWaveAI-style `/api/recap/:jobId/download/video` endpoint first
@@ -105,11 +119,7 @@ export async function downloadVerifiedMp4File(opts: VerifiedMp4DownloadOptions):
   }
 
   // Ensure local stream URL carries explicit attachment filename params
-  const sep = targetUrl.includes('?') ? '&' : '?';
-  const dlUrl =
-    targetUrl.startsWith('/api/recap/video/') && !targetUrl.includes('dl=1')
-      ? `${targetUrl}${sep}dl=1&name=${encodeURIComponent(downloadFilename)}`
-      : targetUrl;
+  const dlUrl = appendMp4DownloadQuery(targetUrl, downloadFilename);
 
   onProgress?.(10);
 

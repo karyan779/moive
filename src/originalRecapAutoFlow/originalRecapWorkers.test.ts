@@ -1,0 +1,1436 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  WorkerManager,
+  WorkerNonRetryableError,
+  DEFAULT_WORKER_CONFIG,
+  EDGE_TTS_MAX_WORKERS,
+  WORKER_CONTROL_BOUNDS,
+  WORKER_SPEED_PRESETS,
+  sanitizeWorkerUiOverrides,
+  detectWorkerSpeedPreset,
+  resolveWorkerConfig,
+  isRetryableWorkerError,
+  computeRetryDelayMs
+} from './workerManager';
+import {
+  runOriginalRecapWorkers,
+  validateVoiceConfigForWorker,
+  createOriginalRecapWorkerController
+} from './originalRecapWorkers';
+import { createOriginalRecapRouter } from './originalRecapRouter';
+import {
+  PRO_DIRECTOR_ADMIN_POOL_EMAIL,
+  isProDirectorAdminPoolEmail,
+  executeOriginalRecapWithGeminiKeyPool
+} from './geminiKeyPoolRotator';
+import {
+  resolveSentenceBounds,
+  countVisualSubtitleChars,
+  computeMaxVisualCharsForFrame,
+  enforceNonOverlappingSubtitleTimeline,
+  buildSubtitleTimeline,
+  splitSubtitleTimelineItems,
+  buildSubtitleAssText,
+  buildOriginalRecapVideoEditFilters
+} from './promptsAndRules';
+
+test('resolveWorkerConfig enforces defaults, Edge cap (<=30), autoRenderWorkers, and lower device/provider limits', () => {
+  assert.deepEqual(DEFAULT_WORKER_CONFIG, {
+    analysisWorkers: 3,
+    aiWorkers: 3,
+    sentenceEditorWorkers: 5,
+    sceneMatchWorkers: 3,
+    edgeTtsWorkers: 25,
+    geminiTtsWorkers: 5,
+    renderWorkers: 2,
+    maxRetries: 2,
+    requestTimeoutMs: 120000,
+    retryDelayMs: 1500,
+    preserveOrder: true,
+    stopOnFatalError: false
+  });
+  assert.equal(EDGE_TTS_MAX_WORKERS, 30);
+
+  // Edge TTS cannot exceed 30 even if caller asks for 80
+  const capped = resolveWorkerConfig(
+    { edgeTtsWorkers: 80, analysisWorkers: 6 },
+    { autoRenderWorkers: 4, maxAnalysisWorkers: 2, deviceMaxWorkers: 12 }
+  );
+  assert.equal(capped.edgeTtsWorkers, 12); // clamped to lower deviceMaxWorkers=12
+  assert.equal(capped.analysisWorkers, 2); // clamped to maxAnalysisWorkers=2
+  assert.equal(capped.renderWorkers, 4); // uses existing autoRenderWorkers=4
+
+  const edgeMaxOnly = resolveWorkerConfig({ edgeTtsWorkers: 45 });
+  assert.equal(edgeMaxOnly.edgeTtsWorkers, 30);
+});
+
+test('WorkerManager bounds concurrency, prevents duplicate tasks, supports pause/resume, cancel, and exponential backoff retries', async () => {
+  assert.equal(computeRetryDelayMs(1, 1500, true), 1500);
+  assert.equal(computeRetryDelayMs(2, 1500, true), 3000);
+  assert.equal(computeRetryDelayMs(3, 1500, true), 6000);
+
+  // Error classification: transient vs non-retryable
+  assert.equal(isRetryableWorkerError(new Error('429 rate limit exceeded')), true);
+  assert.equal(isRetryableWorkerError(new Error('Network ETIMEDOUT timeout')), true);
+  assert.equal(isRetryableWorkerError(new Error('503 temporary unavailable')), true);
+  assert.equal(isRetryableWorkerError(new Error('corrupted temporary file')), true);
+
+  assert.equal(isRetryableWorkerError(new Error('Invalid API key provided (401)')), false);
+  assert.equal(isRetryableWorkerError(new Error('Unsupported voice ID xyz')), false);
+  assert.equal(isRetryableWorkerError(new Error('Invalid request schema: bad payload')), false);
+  assert.equal(isRetryableWorkerError(new Error('Missing required text for TTS')), false);
+  assert.equal(isRetryableWorkerError(new Error('Invalid timestamp: start >= end')), false);
+  assert.equal(isRetryableWorkerError(new Error('Permanent permission failure (403)')), false);
+  assert.equal(isRetryableWorkerError(new Error('Invalid JSON returned')), false);
+
+  let active = 0;
+  let peak = 0;
+  const progressEvents: Array<{ queued: number; running: number; completed: number; total: number }> = [];
+
+  const mgr = new WorkerManager({
+    concurrencyLimit: 3,
+    stage: 'SENTENCE_EDITOR',
+    maxRetries: 2,
+    retryDelayMs: 15,
+    onProgress: (snap) => {
+      progressEvents.push({
+        queued: snap.queued,
+        running: snap.running,
+        completed: snap.completed,
+        total: snap.total
+      });
+    }
+  });
+
+  // Duplicate guard: submitting duplicate taskId or dedupeKey returns same work without running twice
+  let runCount = 0;
+  const tasks = Array.from({ length: 10 }, (_, idx) => ({
+    taskId: `sentence-editor-${idx + 1}`,
+    stage: 'SENTENCE_EDITOR' as const,
+    index: idx + 1,
+    dedupeKey: `s-${idx + 1}`,
+    payload: { index: idx + 1 },
+    execute: async () => {
+      runCount += 1;
+      active += 1;
+      if (active > peak) peak = active;
+      await new Promise((r) => setTimeout(r, 12));
+      active -= 1;
+      return { edited: idx + 1 };
+    }
+  }));
+
+  const batchPromise = mgr.submitAll(tasks);
+
+  // Submit duplicate of index 1 after task #1 is already queued/running
+  const dupPromise = mgr.submit({
+    taskId: 'sentence-editor-dup',
+    stage: 'SENTENCE_EDITOR',
+    index: 1,
+    dedupeKey: 's-1',
+    payload: { index: 1 },
+    execute: async () => {
+      runCount += 100;
+      return { edited: 999 };
+    }
+  });
+
+  const allRes = await Promise.all([batchPromise, dupPromise]);
+  assert.equal(allRes[0].length, 10);
+  assert.equal(allRes[0].every((t) => t.status === 'SUCCESS'), true);
+  assert.equal(runCount, 10, 'Duplicate dedupeKey must not execute twice');
+  assert.ok(peak <= 3 && peak >= 1, `Expected bounded peak <= 3, got ${peak}`);
+  assert.equal(mgr.getCompletedCount(), 10);
+  assert.equal(mgr.getFailedCount(), 0);
+  assert.equal(mgr.getActiveWorkerCount(), 0);
+  assert.equal(mgr.getQueueSize(), 0);
+  assert.ok(progressEvents.length > 0);
+
+  // Transient retry + non-retryable fatal check + manual retry
+  let transientAttempts = 0;
+  let permanentAttempts = 0;
+  let fixPermanent = false;
+
+  const retryMgr = new WorkerManager({
+    concurrencyLimit: 2,
+    stage: 'TTS',
+    maxRetries: 2,
+    retryDelayMs: 15
+  });
+
+  const transientTask = await retryMgr.submit({
+    taskId: 'tts-transient',
+    stage: 'TTS',
+    index: 1,
+    payload: {},
+    execute: async () => {
+      transientAttempts += 1;
+      if (transientAttempts < 2) {
+        throw new Error('429 rate limit');
+      }
+      return 'ok-after-retry';
+    }
+  });
+  assert.equal(transientTask.status, 'SUCCESS');
+  assert.equal(transientTask.attempt, 2);
+
+  const permTask = await retryMgr.submit({
+    taskId: 'tts-perm',
+    stage: 'TTS',
+    index: 2,
+    payload: {},
+    execute: async () => {
+      permanentAttempts += 1;
+      if (!fixPermanent) {
+        throw new WorkerNonRetryableError('UNSUPPORTED_VOICE', 'Unsupported voice ID badVoice');
+      }
+      return 'manual-retry-ok';
+    }
+  });
+  assert.equal(permTask.status, 'FAILED');
+  assert.equal(permTask.attempt, 1, 'Non-retryable error must NOT auto-retry');
+  assert.equal(permanentAttempts, 1);
+
+  fixPermanent = true;
+  const retriedPerm = await retryMgr.retry('tts-perm');
+  assert.equal(retriedPerm.status, 'SUCCESS');
+  assert.equal(retriedPerm.result, 'manual-retry-ok');
+
+  // Pause & Resume + Cancel test
+  const ctrlMgr = new WorkerManager({ concurrencyLimit: 1, stage: 'VIDEO_RENDER', retryDelayMs: 10 });
+  ctrlMgr.pause();
+  const p1 = ctrlMgr.submit({
+    taskId: 'render-1',
+    stage: 'VIDEO_RENDER',
+    index: 1,
+    payload: {},
+    execute: async () => 'seg-1'
+  });
+  const p2 = ctrlMgr.submit({
+    taskId: 'render-2',
+    stage: 'VIDEO_RENDER',
+    index: 2,
+    payload: {},
+    execute: async () => 'seg-2'
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ctrlMgr.getActiveWorkerCount(), 0, 'Paused manager must not dispatch queued tasks');
+  assert.equal(ctrlMgr.getQueueSize(), 2);
+
+  ctrlMgr.resume();
+  const r1 = await p1;
+  const r2 = await p2;
+  assert.equal(r1.status, 'SUCCESS');
+  assert.equal(r2.status, 'SUCCESS');
+
+  // Cancel queued task and shutdown
+  ctrlMgr.pause();
+  const p3 = ctrlMgr.submit({
+    taskId: 'render-3',
+    stage: 'VIDEO_RENDER',
+    index: 3,
+    payload: {},
+    execute: async () => 'seg-3'
+  });
+  assert.equal(ctrlMgr.cancelTask('render-3'), true);
+  const r3 = await p3;
+  assert.equal(r3.status, 'CANCELLED');
+
+  await ctrlMgr.shutdown();
+  await assert.rejects(() =>
+    ctrlMgr.submit({
+      taskId: 'after-shutdown',
+      stage: 'VIDEO_RENDER',
+      index: 4,
+      payload: {},
+      execute: async () => 'never'
+    })
+  );
+});
+
+test('validateVoiceConfigForWorker enforces engine/voice compatibility and rejects unknown or cross-engine voices', () => {
+  const edgeOk = validateVoiceConfigForWorker({ voiceId: 'male', ttsEngine: 'EDGE_TTS' }, 'Burmese');
+  assert.equal(edgeOk.ttsEngine, 'EDGE_TTS');
+  assert.equal(edgeOk.voiceName, 'my-MM-ThihaNeural');
+
+  const gemOk = validateVoiceConfigForWorker(
+    { voiceId: 'Algenib', ttsEngine: 'GEMINI_LIVE_TTS', voiceSpeed: 1.1 },
+    'Burmese'
+  );
+  assert.equal(gemOk.ttsEngine, 'GEMINI_LIVE_TTS');
+  assert.equal(gemOk.voiceName, 'Algenib');
+  assert.equal(gemOk.voiceSpeed, 1.1);
+
+  assert.throws(
+    () => validateVoiceConfigForWorker({ voiceId: 'Kore', ttsEngine: 'EDGE_TTS' }, 'Burmese'),
+    (err: unknown) => err instanceof WorkerNonRetryableError && err.code === 'UNSUPPORTED_VOICE'
+  );
+  assert.throws(
+    () =>
+      validateVoiceConfigForWorker(
+        { voiceId: 'male', ttsEngine: 'GEMINI_STANDARD_TTS' },
+        'Burmese'
+      ),
+    (err: unknown) => err instanceof WorkerNonRetryableError && err.code === 'UNSUPPORTED_VOICE'
+  );
+  assert.throws(
+    () => validateVoiceConfigForWorker({ voiceId: 'non_existent_voice_xyz' }, 'Burmese'),
+    (err: unknown) => err instanceof WorkerNonRetryableError && err.code === 'UNSUPPORTED_VOICE'
+  );
+});
+
+test('runOriginalRecapWorkers orchestrates all 8 stages with bounded concurrency, strict index sorting, non-overlapping scene matching, and recovery warnings', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orig_wk_test_'));
+  const fakeVideoPath = path.join(tmpDir, 'source.mp4');
+  fs.writeFileSync(fakeVideoPath, Buffer.alloc(1024, 1));
+
+  const progressLog: string[] = [];
+  const callOrder: string[] = [];
+  let maxConcurrentObserver = 0;
+  let activeObserver = 0;
+  let maxConcurrentEditor = 0;
+  let activeEditor = 0;
+  let maxConcurrentTts = 0;
+  let activeTts = 0;
+  let maxConcurrentRender = 0;
+  let activeRender = 0;
+  let sceneMatchCallCount = 0;
+
+  try {
+    const out = await runOriginalRecapWorkers({
+      jobId: 'test_wk_full',
+      videoInput: fakeVideoPath,
+      analysisWindows: [
+        { chunkIndex: 0, windowStartSec: 0, windowEndSec: 90, videoPath: fakeVideoPath },
+        { chunkIndex: 1, windowStartSec: 85, windowEndSec: 175, videoPath: fakeVideoPath },
+        { chunkIndex: 2, windowStartSec: 170, windowEndSec: 220, videoPath: fakeVideoPath }
+      ],
+      category: 'Mystery / Thriller / True Crime',
+      targetLanguage: 'Burmese',
+      scriptStyle: 'Storytelling',
+      narrationTone: 'Dramatic',
+      targetLength: 'Short',
+      voiceConfig: {
+        voiceId: 'Algenib',
+        ttsEngine: 'GEMINI_STANDARD_TTS',
+        voiceSpeed: 1.0
+      },
+      audioConfig: {
+        useOriginalAudio: false,
+        backgroundMusicVolume: 0.12
+      },
+      renderConfig: {
+        autoRenderWorkers: 3,
+        subtitlesEnabled: true
+      },
+      workerConfig: {
+        analysisWorkers: 2,
+        sentenceEditorWorkers: 3,
+        sceneMatchWorkers: 2,
+        geminiTtsWorkers: 2,
+        retryDelayMs: 10
+      },
+      onProgress: (snap) => {
+        progressLog.push(snap.message);
+      },
+      adapters: {
+        resolveVideoPath: async (p) => p,
+        probeVideo: async () => ({
+          width: 1280,
+          height: 720,
+          durationSec: 220,
+          fps: 30,
+          hasAudio: true
+        }),
+        extractVideoWindow: async (_src, _w, dest) => dest,
+        detectShotCuts: async (_src, w) => [0, 8, 16, 24, w.clipDurationSec],
+        generateJsonWithVideo: async (prompt, _clip) => {
+          if (prompt.includes('Scene Observer Agent')) {
+            activeObserver += 1;
+            if (activeObserver > maxConcurrentObserver) maxConcurrentObserver = activeObserver;
+
+            const isWindow1 = prompt.includes('Agent #1 ');
+            const isWindow2 = prompt.includes('Agent #2 ');
+            const isWindow3 = prompt.includes('Agent #3 ');
+            // Stagger finish order so Window 2 finishes before Window 1!
+            await new Promise((r) => setTimeout(r, isWindow1 ? 30 : isWindow2 ? 5 : 15));
+            activeObserver -= 1;
+
+            if (isWindow3) {
+              // Simulate permanent failure on Window 3 to verify incomplete-window handling (no invented beats)
+              throw new WorkerNonRetryableError('INVALID_SCHEMA', 'Window 3 unreadable');
+            }
+            callOrder.push(isWindow1 ? 'obs_0' : 'obs_1');
+            return JSON.stringify({
+              summary: isWindow1 ? 'Opening discovery' : 'Midnight pursuit',
+              beats: [
+                {
+                  relStartSec: 4,
+                  relEndSec: 12,
+                  visualAction: isWindow1 ? 'Detective inspects locked door' : 'Suspect flees alley',
+                  dialogueOrSound: 'Footsteps',
+                  importance: 'high'
+                },
+                {
+                  relStartSec: 0,
+                  relEndSec: 3,
+                  visualAction: 'Channel intro logo slate',
+                  dialogueOrSound: 'Jingle',
+                  importance: 'low'
+                }
+              ]
+            });
+          }
+
+          // Stage 5 Scene Match: return an overlapping range on first call to verify rejection + retry
+          sceneMatchCallCount += 1;
+          if (sceneMatchCallCount === 1) {
+            return JSON.stringify({
+              matches: [
+                { sentenceIndex: 1, relStartSec: 4, relEndSec: 10, reason: 'Lock pick' },
+                { sentenceIndex: 2, relStartSec: 6, relEndSec: 12, reason: 'Intentional overlap test' }
+              ]
+            });
+          }
+          return JSON.stringify({
+            matches: [
+              { sentenceIndex: 1, relStartSec: 4, relEndSec: 10, reason: 'Lock pick' },
+              { sentenceIndex: 2, relStartSec: 18, relEndSec: 25, reason: 'Clean corridor shot' },
+              { sentenceIndex: 3, relStartSec: 12, relEndSec: 18, reason: 'Alley chase' },
+              { sentenceIndex: 4, relStartSec: 30, relEndSec: 36, reason: 'Evidence found' }
+            ]
+          });
+        },
+        generateJsonText: async (prompt) => {
+          if (prompt.includes('Master Story Architect Agent')) {
+            assert.ok(callOrder.includes('obs_0') && callOrder.includes('obs_1'));
+            callOrder.push('master_story');
+            return JSON.stringify({
+              suggestedTitle: 'ညသန်းခေါင် လျှို့ဝှက်ချက်',
+              masterSummary: 'Detective investigates locked door at 4s and chases suspect at 90s.'
+            });
+          }
+          if (prompt.includes('Lead Recap Scriptwriter Agent')) {
+            assert.ok(callOrder.includes('master_story'));
+            callOrder.push('scriptwriter');
+            return JSON.stringify({
+              sentences: [
+                { index: 1, text: 'ပထမဆုံး စုံထောက်က တံခါးကို စစ်ဆေးပါတယ်။', refSec: 6, visualHint: 'Locked door' },
+                { index: 2, text: 'အခန်းထဲမှာ သံသယဖြစ်စရာ သဲလွန်စ တွေ့လိုက်ရပါတယ်။', refSec: 20, visualHint: 'Room clue' },
+                { index: 3, text: 'ညသန်းခေါင်မှာ သံသယရှိသူက ထွက်ပြေးသွားပါတယ်။', refSec: 100, visualHint: 'Suspect running' },
+                { index: 4, text: 'နောက်ဆုံးမှာ အမှုမှန် ပေါ်ပေါက်သွားခဲ့ပါတယ်။', refSec: 130, visualHint: 'Case solved' }
+              ]
+            });
+          }
+          // Stage 4 Sentence Editor: fail sentence #2 permanently to verify fallback to Stage 3 sentence
+          activeEditor += 1;
+          if (activeEditor > maxConcurrentEditor) maxConcurrentEditor = activeEditor;
+          await new Promise((r) => setTimeout(r, 10));
+          activeEditor -= 1;
+
+          if (prompt.includes('သဲလွန်စ')) {
+            throw new WorkerNonRetryableError('MISSING_TEXT', 'Empty text');
+          }
+          const matchLine = prompt.match(/CURRENT SPOKEN SENTENCE:\n([\s\S]+)$/);
+          return JSON.stringify({
+            text: `ပြင်ဆင်ပြီး: ${(matchLine?.[1] || '').trim()}`
+          });
+        },
+        synthesizeSentenceVoiceover: async ({ text, destWavPath }) => {
+          activeTts += 1;
+          if (activeTts > maxConcurrentTts) maxConcurrentTts = activeTts;
+          // Reverse delay: sentence 4 finishes faster than sentence 1 to verify strict sort
+          const idxNum = destWavPath.match(/_(\d+)\.wav$/)?.[1] || '1';
+          await new Promise((r) => setTimeout(r, (5 - Number(idxNum)) * 6));
+          activeTts -= 1;
+          fs.writeFileSync(destWavPath, Buffer.alloc(64, 2));
+          return { wavPath: destWavPath, durationSec: text.length > 5 ? 4.2 : 3.5 };
+        },
+        applyTempoToAudio: async (inWav, outWav) => {
+          fs.writeFileSync(outWav, Buffer.alloc(64, 3));
+          return { wavPath: outWav, durationSec: 4.5 };
+        },
+        assembleVoiceoverMaster: async (clipPaths, destWav) => {
+          // Must strictly arrive in order 1, 2, 3, 4!
+          const indices = clipPaths.map((p) => Number(p.match(/_(\d+)\.wav$/)?.[1]));
+          assert.deepEqual(indices, [1, 2, 3, 4]);
+          fs.writeFileSync(destWav, Buffer.alloc(128, 4));
+          return { wavPath: destWav, durationSec: 18.0 };
+        },
+        renderSegment: async ({ sentenceIndex, destSegmentPath }) => {
+          activeRender += 1;
+          if (activeRender > maxConcurrentRender) maxConcurrentRender = activeRender;
+          await new Promise((r) => setTimeout(r, (5 - sentenceIndex) * 5));
+          activeRender -= 1;
+          fs.writeFileSync(destSegmentPath, Buffer.alloc(128, 5));
+          return destSegmentPath;
+        },
+        concatRenderedSegments: async ({ segmentPaths, outputVideoPath }) => {
+          const segIndices = segmentPaths.map((p) => Number(p.match(/_seg_(\d+)\.mp4$/)?.[1]));
+          assert.deepEqual(segIndices, [1, 2, 3, 4]);
+          fs.writeFileSync(outputVideoPath, Buffer.alloc(512, 6));
+          return outputVideoPath;
+        }
+      }
+    });
+
+    assert.equal(out.success, true);
+    assert.equal(out.errors.length, 0);
+    assert.ok(out.outputVideo.endsWith('_final.mp4'));
+    assert.ok(fs.existsSync(out.outputVideo));
+
+    // Peak concurrency respected configured limits
+    assert.ok(maxConcurrentObserver <= 2, `Observer peak ${maxConcurrentObserver} exceeded 2`);
+    assert.ok(maxConcurrentEditor <= 3, `Editor peak ${maxConcurrentEditor} exceeded 3`);
+    assert.ok(maxConcurrentTts <= 2, `TTS peak ${maxConcurrentTts} exceeded 2`);
+    assert.ok(maxConcurrentRender <= 3, `Render peak ${maxConcurrentRender} exceeded autoRenderWorkers=3`);
+    assert.equal(out.workerStats.render.concurrencyLimit, 3);
+
+    // Incomplete Window #3 warning & kept original sentence #2 warning
+    assert.ok(out.warnings.some((w) => w.includes('window #2 marked incomplete')));
+    assert.ok(out.warnings.some((w) => w.includes('Sentence #2 polish failed')));
+
+    // Sorted sentences, preserved refSec & original sentence #2
+    assert.deepEqual(
+      out.sentences.map((s) => s.index),
+      [1, 2, 3, 4]
+    );
+    assert.equal(out.sentences[1].text, 'အခန်းထဲမှာ သံသယဖြစ်စရာ သဲလွန်စ တွေ့လိုက်ရပါတယ်။');
+    assert.equal(out.sentences[0].refSec, 6);
+
+    // Non-overlapping scene matches sorted strictly by sentenceIndex
+    const accepted = out.sceneMatches.filter((m): m is Extract<typeof m, { absStartSec: number }> => !m.needsFallback);
+    assert.equal(accepted.length, 4);
+    for (let i = 0; i < accepted.length; i++) {
+      for (let j = i + 1; j < accepted.length; j++) {
+        const overlap =
+          Math.min(accepted[i].absEndSec, accepted[j].absEndSec) -
+          Math.max(accepted[i].absStartSec, accepted[j].absStartSec);
+        assert.ok(overlap <= 0.01, `Found unexpected overlap between ${accepted[i].sentenceIndex} and ${accepted[j].sentenceIndex}`);
+      }
+    }
+
+    // Voiceover timeline sorted strictly by sentenceIndex 1..4
+    assert.deepEqual(
+      out.voiceoverTimeline.map((v) => v.sentenceIndex),
+      [1, 2, 3, 4]
+    );
+    assert.ok(progressLog.some((m) => m.includes('Scene Observer:')));
+    assert.ok(progressLog.some((m) => m.includes('TTS:')));
+    assert.ok(progressLog.some((m) => m.includes('Render:')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Isolated /workers/* router routes support run, status, pause, resume, and cancel alongside existing routes', async () => {
+  const express = (await import('express')).default;
+  const http = await import('http');
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api/original-recap',
+    createOriginalRecapRouter({
+      workerAdapters: {
+        resolveVideoPath: async (p) => p,
+        probeVideo: async () => ({
+          width: 1280,
+          height: 720,
+          durationSec: 40,
+          fps: 30,
+          hasAudio: false
+        }),
+        extractVideoWindow: async (_s, _w, d) => {
+          await new Promise((r) => setTimeout(r, 80));
+          return d;
+        }
+      }
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  try {
+    // Existing /demo-sample route still works completely unchanged
+    const sampleRes = await fetch(`http://127.0.0.1:${port}/api/original-recap/demo-sample`);
+    assert.equal(sampleRes.status, 200);
+
+    // Start new isolated worker job
+    const startRes = await fetch(`http://127.0.0.1:${port}/api/original-recap/workers/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoInput: '/tmp/dummy.mp4',
+        voiceConfig: { voiceId: 'Kore', ttsEngine: 'GEMINI_STANDARD_TTS' }
+      })
+    });
+    assert.equal(startRes.status, 202);
+    const startJson = (await startRes.json()) as { ok: boolean; jobId: string; status: string };
+    assert.equal(startJson.ok, true);
+    assert.ok(startJson.jobId.startsWith('orig_wk_'));
+
+    const pauseRes = await fetch(
+      `http://127.0.0.1:${port}/api/original-recap/workers/${startJson.jobId}/pause`,
+      { method: 'POST' }
+    );
+    assert.equal(pauseRes.status, 200);
+
+    const cancelRes = await fetch(
+      `http://127.0.0.1:${port}/api/original-recap/workers/${startJson.jobId}/cancel`,
+      { method: 'POST' }
+    );
+    assert.equal(cancelRes.status, 200);
+    const cancelJson = (await cancelRes.json()) as { ok: boolean; status: string };
+    assert.equal(cancelJson.status, 'cancelled');
+
+    const statusRes = await fetch(
+      `http://127.0.0.1:${port}/api/original-recap/workers/status/${startJson.jobId}`
+    );
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { ok: boolean; status: string };
+    assert.equal(statusJson.status, 'cancelled');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('runOriginalRecapWorkers controller cancels active pipeline cleanly without corrupting partial state', async () => {
+  const controller = createOriginalRecapWorkerController();
+  const resPromise = runOriginalRecapWorkers({
+    videoInput: 'dummy.mp4',
+    category: 'Movie / Series',
+    targetLanguage: 'Burmese',
+    scriptStyle: 'Natural Flow',
+    narrationTone: 'Natural',
+    targetLength: 'Short',
+    voiceConfig: { voiceId: 'Kore' },
+    controller,
+    adapters: {
+      resolveVideoPath: async (p) => p,
+      probeVideo: async () => ({
+        width: 1280,
+        height: 720,
+        durationSec: 60,
+        fps: 30,
+        hasAudio: false
+      }),
+      extractVideoWindow: async (_s, _w, d) => d,
+      generateJsonWithVideo: async () => {
+        await new Promise((r) => setTimeout(r, 100));
+        return JSON.stringify({ summary: 'x', beats: [] });
+      }
+    }
+  });
+
+  setTimeout(() => controller.cancel(), 25);
+  const res = await resPromise;
+  assert.equal(res.success, false);
+  assert.ok(res.errors.some((e) => e.toLowerCase().includes('cancel')));
+});
+
+test('POST /api/original-recap/run supports useWorkers: true with live workerProgress, pause/resume/cancel, and sync worker output', async () => {
+  const express = (await import('express')).default;
+  const http = await import('http');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orig_run_wk_'));
+  const fakeVideoPath = path.join(tmpDir, 'input.mp4');
+  fs.writeFileSync(fakeVideoPath, Buffer.alloc(1024, 1));
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api/original-recap',
+    createOriginalRecapRouter({
+      workerAdapters: {
+        resolveVideoPath: async () => fakeVideoPath,
+        probeVideo: async () => ({
+          width: 1280,
+          height: 720,
+          durationSec: 45,
+          fps: 30,
+          hasAudio: true
+        }),
+        extractVideoWindow: async (_s, _w, d) => {
+          await new Promise((r) => setTimeout(r, 40));
+          return d;
+        },
+        detectShotCuts: async () => [0, 10, 20, 30, 45],
+        generateJsonWithVideo: async (prompt) => {
+          if (prompt.includes('Scene Observer Agent')) {
+            return JSON.stringify({
+              summary: 'Opening scene',
+              beats: [
+                {
+                  relStartSec: 2,
+                  relEndSec: 12,
+                  visualAction: 'Hero enters room',
+                  dialogueOrSound: 'Door creak',
+                  importance: 'high'
+                }
+              ]
+            });
+          }
+          return JSON.stringify({
+            matches: [
+              { sentenceIndex: 1, relStartSec: 2, relEndSec: 8, reason: 'Hero enters room' },
+              { sentenceIndex: 2, relStartSec: 14, relEndSec: 20, reason: 'Room search' }
+            ]
+          });
+        },
+        generateJsonText: async (prompt) => {
+          if (prompt.includes('Master Story Architect Agent')) {
+            return JSON.stringify({
+              suggestedTitle: 'Hero Investigation',
+              masterSummary: 'Hero enters the room at [2.0s] and searches for clues.'
+            });
+          }
+          if (prompt.includes('Lead Recap Scriptwriter Agent')) {
+            return JSON.stringify({
+              sentences: [
+                { index: 1, text: 'သူရဲကောင်းက အခန်းထဲကို ဝင်လာပါတယ်။', refSec: 4, visualHint: 'Door' },
+                { index: 2, text: 'အခန်းထဲမှာ သဲလွန်စတွေကို စတင်ရှာဖွေပါတယ်။', refSec: 16, visualHint: 'Search' }
+              ]
+            });
+          }
+          return JSON.stringify({ text: 'အခန်းထဲကို တိတ်တဆိတ် ဝင်လာပါတယ်။' });
+        },
+        synthesizeSentenceVoiceover: async ({ destWavPath }) => {
+          fs.writeFileSync(destWavPath, Buffer.alloc(64, 2));
+          return { wavPath: destWavPath, durationSec: 4.0 };
+        },
+        applyTempoToAudio: async (_inWav, outWav) => {
+          fs.writeFileSync(outWav, Buffer.alloc(64, 3));
+          return { wavPath: outWav, durationSec: 4.0 };
+        },
+        assembleVoiceoverMaster: async (_clips, destWav) => {
+          fs.writeFileSync(destWav, Buffer.alloc(128, 4));
+          return { wavPath: destWav, durationSec: 8.0 };
+        },
+        renderSegment: async ({ destSegmentPath }) => {
+          fs.writeFileSync(destSegmentPath, Buffer.alloc(64, 5));
+          return destSegmentPath;
+        },
+        concatRenderedSegments: async ({ outputVideoPath }) => {
+          fs.writeFileSync(outputVideoPath, Buffer.alloc(256, 6));
+          return outputVideoPath;
+        }
+      }
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  try {
+    // 1. Synchronous run with useWorkers: true produces full result + workerStats
+    const syncRes = await fetch(`http://127.0.0.1:${port}/api/original-recap/run?sync=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoInput: fakeVideoPath,
+        useWorkers: true,
+        useOriginalAudio: true,
+        voiceId: 'Kore',
+        category: 'Movie / Series',
+        targetLanguage: 'Burmese',
+        targetLength: 'Short'
+      })
+    });
+    assert.equal(syncRes.status, 200);
+    const syncJson = (await syncRes.json()) as {
+      ok: boolean;
+      jobId: string;
+      status: string;
+      outputVideoUrl?: string;
+      workerStats?: { tts: { completed: number }; render: { completed: number } };
+      result?: { success: boolean; audioMix?: { useOriginalAudio: boolean } };
+    };
+    assert.equal(syncJson.ok, true);
+    assert.equal(syncJson.status, 'completed');
+    assert.ok(syncJson.outputVideoUrl?.startsWith('/api/original-recap/video/orig_'));
+    assert.equal(syncJson.result?.success, true);
+    assert.equal(syncJson.result?.audioMix?.useOriginalAudio, true);
+    assert.equal(syncJson.workerStats?.tts.completed, 2);
+    assert.equal(syncJson.workerStats?.render.completed, 2);
+
+    // 2. Async run with useWorkers: true supports pause -> resume -> cancel
+    const asyncRes = await fetch(`http://127.0.0.1:${port}/api/original-recap/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoInput: fakeVideoPath,
+        useWorkers: true,
+        voiceId: 'Kore'
+      })
+    });
+    assert.equal(asyncRes.status, 202);
+    const asyncJson = (await asyncRes.json()) as {
+      ok: boolean;
+      jobId: string;
+      useWorkers?: boolean;
+    };
+    assert.equal(asyncJson.ok, true);
+    assert.equal(asyncJson.useWorkers, true);
+
+    const pauseRes = await fetch(
+      `http://127.0.0.1:${port}/api/original-recap/pause/${asyncJson.jobId}`,
+      { method: 'POST' }
+    );
+    assert.equal(pauseRes.status, 200);
+    assert.equal(((await pauseRes.json()) as { status: string }).status, 'paused');
+
+    const resumeRes = await fetch(
+      `http://127.0.0.1:${port}/api/original-recap/resume/${asyncJson.jobId}`,
+      { method: 'POST' }
+    );
+    assert.equal(resumeRes.status, 200);
+    assert.equal(((await resumeRes.json()) as { status: string }).status, 'running');
+
+    const cancelRes = await fetch(
+      `http://127.0.0.1:${port}/api/original-recap/cancel/${asyncJson.jobId}`,
+      { method: 'POST' }
+    );
+    assert.equal(cancelRes.status, 200);
+    assert.equal(((await cancelRes.json()) as { status: string }).status, 'cancelled');
+
+    const statusRes = await fetch(
+      `http://127.0.0.1:${port}/api/original-recap/status/${asyncJson.jobId}`
+    );
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { ok: boolean; status: string; useWorkers?: boolean };
+    assert.equal(statusJson.status, 'cancelled');
+    assert.equal(statusJson.useWorkers, true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Pro Director subtitles match Original Recap 74-char cue sizing and 150s targets yield >= 40 sentences', () => {
+  // Natural Original Recap-length Burmese cue (~66 chars) stays intact as 1 single full line (never over-chopped)
+  const originalRecapCue =
+    'ကောင်လေးက ဟိုနားမှာရှိနေတယ်လို့ လက်ညှိုးထိုးပြလိုက်တဲ့အချိန်မှာပဲ';
+  const intactBuilt = buildSubtitleTimeline(
+    [
+      {
+        sentenceIndex: 1,
+        text: originalRecapCue,
+        voiceStartSec: 0,
+        voiceEndSec: 4.2,
+        voiceDurationSec: 4.2,
+        visualStartSec: 0,
+        visualEndSec: 4.2,
+        visualDurationSec: 4.2
+      }
+    ],
+    { maxCharsPerCue: 74 }
+  );
+  assert.equal(intactBuilt.length, 1, 'Expected 66-char Original Recap cue to stay as 1 intact line');
+  assert.equal(intactBuilt[0].text, originalRecapCue);
+
+  // Overly long 100-char sentence splits cleanly into 2 balanced Original Recap-sized cues
+  const longSentence =
+    'နောက်ဆုံးမှာတော့ တာအိုဆရာက ငွေပိုတောင်းပြီး ဒီပြဿနာကို ဖြေရှင်းဖို့ တိုက်ခန်းထဲကို လိုက်သွားခဲ့ပါတယ်။';
+  const built = buildSubtitleTimeline(
+    [
+      {
+        sentenceIndex: 1,
+        text: longSentence,
+        voiceStartSec: 0,
+        voiceEndSec: 6.0,
+        voiceDurationSec: 6.0,
+        visualStartSec: 0,
+        visualEndSec: 6.0,
+        visualDurationSec: 6.0
+      }
+    ],
+    { maxCharsPerCue: 74 }
+  );
+  assert.equal(built.length, 2, `Expected 100-char Burmese line to split into 2 balanced cues, got ${built.length}`);
+  assert.equal(built[0].startSec, 0);
+  assert.equal(built[built.length - 1].endSec, 6);
+  for (let i = 0; i < built.length; i++) {
+    assert.ok(
+      built[i].text.length >= 25 && built[i].text.length <= 78,
+      `Expected balanced cue length 25..78, got ${built[i].text.length}: ${built[i].text}`
+    );
+    if (i > 0) {
+      const gapSec = built[i].startSec - built[i - 1].endSec;
+      assert.ok(gapSec >= 0 && gapSec <= 0.06, `Expected sequential phrase gap 0..0.06s, got ${gapSec}`);
+    }
+  }
+
+  // Portrait ASS matches Original Recap: keeps 66-char cue intact (1 Dialogue) and splits 100-char sentence into 2 Dialogues
+  const intactPortraitAss = buildSubtitleAssText(
+    [{ sentenceIndex: 1, text: originalRecapCue, startSec: 0, endSec: 4.2 }],
+    720,
+    1280,
+    'Burmese'
+  );
+  const intactDialogues = intactPortraitAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  assert.equal(intactDialogues.length, 1);
+  assert.ok(intactPortraitAss.includes(',47,'), 'Expected default 720x1280 fontSize=47 matching computeAssSubtitleFontSize(40, 720, 1280)');
+
+  const portraitAss = buildSubtitleAssText(
+    [{ sentenceIndex: 1, text: longSentence, startSec: 0, endSec: 6.0 }],
+    720,
+    1280,
+    'Burmese'
+  );
+  const dialogueLines = portraitAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  assert.equal(dialogueLines.length, 2, `Expected 2 balanced cues on 9:16 portrait, got ${dialogueLines.length}`);
+
+  // Short sentence remains single cue
+  const shortOnly = splitSubtitleTimelineItems(
+    [{ sentenceIndex: 1, text: 'စက်ဘီးဟောင်းကို စတင်ပြုပြင်ပါတယ်။', startSec: 0, endSec: 4.5 }],
+    74
+  );
+  assert.equal(shortOnly.length, 1);
+
+  // 2:30 (150s) target duration yields >= 40 sentences so output reaches ~2:05-2:30 at real TTS pace
+  const bounds150 = resolveSentenceBounds({
+    targetLength: 'Medium',
+    targetDurationSec: 150,
+    sourceDurationSec: 150
+  });
+  assert.equal(bounds150.targetDurationSec, 150);
+  assert.ok(bounds150.minSentences >= 40, `Expected minSentences >= 40 for 150s video, got ${bounds150.minSentences}`);
+  assert.ok(bounds150.maxSentences >= 50, `Expected maxSentences >= 50 for 150s video, got ${bounds150.maxSentences}`);
+});
+
+test('Worker speed presets and sanitizeWorkerUiOverrides enforce bounds and preset detection', () => {
+  assert.equal(detectWorkerSpeedPreset(WORKER_SPEED_PRESETS.balanced.config), 'balanced');
+  assert.equal(detectWorkerSpeedPreset(WORKER_SPEED_PRESETS.vps_safe.config), 'vps_safe');
+  assert.equal(detectWorkerSpeedPreset(WORKER_SPEED_PRESETS.turbo.config), 'turbo');
+
+  const clamped = sanitizeWorkerUiOverrides({
+    analysisWorkers: 99,
+    sentenceEditorWorkers: 0,
+    sceneMatchWorkers: 5,
+    edgeTtsWorkers: 99,
+    geminiTtsWorkers: Number.NaN,
+    renderWorkers: -2
+  });
+  assert.equal(clamped.analysisWorkers, WORKER_CONTROL_BOUNDS.analysisWorkers.max);
+  assert.equal(clamped.sentenceEditorWorkers, WORKER_CONTROL_BOUNDS.sentenceEditorWorkers.min);
+  assert.equal(clamped.sceneMatchWorkers, 5);
+  assert.equal(clamped.edgeTtsWorkers, EDGE_TTS_MAX_WORKERS);
+  assert.equal(clamped.geminiTtsWorkers, WORKER_CONTROL_BOUNDS.geminiTtsWorkers.defaultVal);
+  assert.equal(clamped.renderWorkers, WORKER_CONTROL_BOUNDS.renderWorkers.min);
+  assert.equal(detectWorkerSpeedPreset(clamped), 'custom');
+});
+
+test('buildOriginalRecapVideoEditFilters clamps thin Watermark Blur boxblur chroma radius to valid YUV420P bounds', () => {
+  // Reproduces thin horizontal blur bar (blurHeight=5% on 720x1280 => bh=64px, max FFmpeg chroma radius=16)
+  const thinPlan = buildOriginalRecapVideoEditFilters(1280, 720, {
+    aspectRatio: '9:16',
+    fitMode: 'pad',
+    blurWatermark: true,
+    blurX: 0,
+    blurY: 61,
+    blurWidth: 100,
+    blurHeight: 5
+  });
+  const thinGraph = thinPlan.filterGraphParts.join(';');
+  const m = thinGraph.match(/\[vblur_src\]crop=(\d+):(\d+):(\d+):(\d+),boxblur=(\d+):2:(\d+):2\[vblur_box\]/);
+  assert.ok(m, `Expected clamped watermark boxblur filter, got: ${thinGraph}`);
+  const [, bwStr, bhStr, bxStr, byStr, lumaRStr, chromaRStr] = m!;
+  const bw = Number(bwStr);
+  const bh = Number(bhStr);
+  const bx = Number(bxStr);
+  const by = Number(byStr);
+  const lumaR = Number(lumaRStr);
+  const chromaR = Number(chromaRStr);
+  assert.equal(bw % 2, 0);
+  assert.equal(bh % 2, 0);
+  assert.equal(bx % 2, 0);
+  assert.equal(by % 2, 0);
+  assert.ok(bx + bw <= thinPlan.outW);
+  assert.ok(by + bh <= thinPlan.outH);
+  assert.ok(lumaR >= 1 && lumaR <= Math.floor(Math.min(bw, bh) / 2));
+  assert.ok(chromaR >= 1 && chromaR <= Math.floor(Math.min(bw, bh) / 4), `chromaR=${chromaR} must be <= ${Math.floor(Math.min(bw, bh) / 4)}`);
+
+  // Ultra-thin 3% height bar on 720x1280 (bh=38px => chroma radius <= 9)
+  const ultraThin = buildOriginalRecapVideoEditFilters(1280, 720, {
+    aspectRatio: '9:16',
+    fitMode: 'pad',
+    blurWatermark: true,
+    blurX: 0,
+    blurY: 95,
+    blurWidth: 100,
+    blurHeight: 3
+  });
+  const m2 = ultraThin.filterGraphParts
+    .join(';')
+    .match(/\[vblur_src\]crop=(\d+):(\d+):(\d+):(\d+),boxblur=(\d+):2:(\d+):2\[vblur_box\]/);
+  assert.ok(m2);
+  const bw2 = Number(m2![1]);
+  const bh2 = Number(m2![2]);
+  const chromaR2 = Number(m2![6]);
+  assert.ok(chromaR2 >= 1 && chromaR2 <= Math.floor(Math.min(bw2, bh2) / 4));
+});
+
+test('Pro Director subtitles prevent overlapping ASS timestamps and 2-line visual wrapping on 9:16 portrait', () => {
+  const parseAssTimeToCs = (t: string): number => {
+    const [h, m, sAndCs] = t.split(':');
+    const [s, cs] = sAndCs.split('.');
+    return Number(h) * 360000 + Number(m) * 6000 + Number(s) * 100 + Number(cs);
+  };
+
+  // 1) Touching and overlapping consecutive sentences must emit strictly non-overlapping ASS Dialogue intervals
+  const overlappingVoiceover = [
+    {
+      sentenceIndex: 1,
+      text: 'အဲ့ဒီကလေးတစ္ဆေလေးရဲ့ မျက်လုံးတွေက အမည်းရောင်ကြီးဖြစ်နေပြီး',
+      voiceStartSec: 0.0,
+      voiceEndSec: 4.5,
+      voiceDurationSec: 4.5,
+      visualStartSec: 0,
+      visualEndSec: 4.5,
+      visualDurationSec: 4.5
+    },
+    {
+      sentenceIndex: 2,
+      text: 'ကောင်လေးက ဟိုနားမှာရှိနေတယ်လို့ လက်ညှိုးထိုးပြလိုက်တဲ့အချိန်မှာပဲ',
+      voiceStartSec: 4.5, // touches previous endSec exactly
+      voiceEndSec: 8.8,
+      voiceDurationSec: 4.3,
+      visualStartSec: 4.5,
+      visualEndSec: 8.8,
+      visualDurationSec: 4.3
+    },
+    {
+      sentenceIndex: 3,
+      text: 'နောက်ဆုံးမှာတော့ တာအိုဆရာက ငွေပိုတောင်းပြီး ဒီပြဿနာကို ဖြေရှင်းဖို့ တိုက်ခန်းထဲကို လိုက်သွားခဲ့ပါတယ်။',
+      voiceStartSec: 8.6, // intentionally overlaps previous by 200ms
+      voiceEndSec: 13.4,
+      voiceDurationSec: 4.8,
+      visualStartSec: 8.6,
+      visualEndSec: 13.4,
+      visualDurationSec: 4.8
+    },
+    {
+      sentenceIndex: 4,
+      text: 'အဲ့ဒီနောက်မှာတော့ မိန်းကလေးက ကြောက်လန့်တကြားနဲ့ အခန်းထဲကနေ အမြန်ဆုံး ပြေးထွက်သွားခဲ့ပါတော့တယ်။',
+      voiceStartSec: 13.4,
+      voiceEndSec: 17.9,
+      voiceDurationSec: 4.5,
+      visualStartSec: 13.4,
+      visualEndSec: 17.9,
+      visualDurationSec: 4.5
+    }
+  ];
+
+  const maxVisPortrait = computeMaxVisualCharsForFrame(720, 1280, 47, 43, true);
+  assert.equal(maxVisPortrait, 40, 'Expected 720x1280 box_black visual char budget of 40');
+
+  const timeline = buildSubtitleTimeline(overlappingVoiceover, {
+    maxCharsPerCue: 74,
+    maxVisualChars: maxVisPortrait
+  });
+  // First two cues (visual=40 and visual=39) stay intact; 3rd & 4th split cleanly into 1-line phrases
+  assert.ok(timeline.length >= 6, `Expected >= 6 clean single-line cues, got ${timeline.length}`);
+  for (let i = 0; i < timeline.length; i++) {
+    assert.ok(
+      countVisualSubtitleChars(timeline[i].text) <= maxVisPortrait,
+      `Cue #${i} exceeds portrait single-line visual limit (${countVisualSubtitleChars(timeline[i].text)} > ${maxVisPortrait}): ${timeline[i].text}`
+    );
+    if (i > 0) {
+      assert.ok(
+        timeline[i].startSec >= timeline[i - 1].endSec + 0.025,
+        `Timeline cue #${i} overlaps or touches previous cue: prevEnd=${timeline[i - 1].endSec}, start=${timeline[i].startSec}`
+      );
+    }
+  }
+
+  const assText = buildSubtitleAssText(timeline, 720, 1280, 'Burmese', {
+    style: 'box_black',
+    fontSize: 40
+  });
+  const dialogues = assText
+    .split('\n')
+    .filter((line) => line.startsWith('Dialogue: 0,'))
+    .map((line) => {
+      const parts = line.split(',');
+      return {
+        startCs: parseAssTimeToCs(parts[1]),
+        endCs: parseAssTimeToCs(parts[2]),
+        text: parts.slice(9).join(',')
+      };
+    });
+
+  assert.equal(dialogues.length, timeline.length);
+  for (let i = 0; i < dialogues.length; i++) {
+    assert.ok(dialogues[i].endCs > dialogues[i].startCs, `Dialogue #${i} has non-positive duration`);
+    assert.ok(!dialogues[i].text.includes('\\N'), `Dialogue #${i} must stay single-line`);
+    if (i > 0) {
+      assert.ok(
+        dialogues[i].startCs > dialogues[i - 1].endCs,
+        `ASS Dialogue #${i} overlaps previous Dialogue (causes top/bottom stacking): prevEndCs=${dialogues[i - 1].endCs}, startCs=${dialogues[i].startCs}`
+      );
+    }
+  }
+
+  // 2) Short parent sentence split into multiple cues never overshoots into the next sentence
+  const tightSplit = splitSubtitleTimelineItems(
+    [
+      {
+        sentenceIndex: 1,
+        text: 'ဒီအချိန်မှာတော့ ကောင်လေးက ကြောက်လန့်ပြီး တံခါးနောက်မှာ ပုန်းနေလိုက်ပါတော့တယ်။',
+        startSec: 1.0,
+        endSec: 1.55
+      },
+      {
+        sentenceIndex: 2,
+        text: 'အခန်းထဲက မီးတွေ ရုတ်တရက် မှိတ်သွားပါတယ်။',
+        startSec: 1.55,
+        endSec: 4.0
+      }
+    ],
+    74,
+    { maxVisualChars: 40 }
+  );
+  assert.ok(tightSplit.length >= 3);
+  for (let i = 1; i < tightSplit.length; i++) {
+    assert.ok(
+      tightSplit[i].startSec >= tightSplit[i - 1].endSec + 0.025,
+      `Tight split cue #${i} overlapped previous cue`
+    );
+  }
+
+  // 3) Visual-wide Burmese sentence (len=68 <= 74, but visual=46 > 40) splits to stay 1-line on 9:16 portrait
+  const wideLine = 'အဲ့ဒီအခန်းထဲမှာ ထူးဆန်းတဲ့ အရိပ်မည်းကြီးတစ်ခု ရုတ်တရက် ပေါ်ထွက်လာပါတယ်။';
+  assert.ok(wideLine.length <= 74);
+  assert.ok(countVisualSubtitleChars(wideLine) > 40);
+  const wideAss = buildSubtitleAssText(
+    [{ sentenceIndex: 1, text: wideLine, startSec: 0, endSec: 4.4 }],
+    720,
+    1280,
+    'Burmese',
+    { style: 'box_black', fontSize: 40 }
+  );
+  const wideDialogues = wideAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  assert.equal(wideDialogues.length, 2, 'Expected 46-visual-char cue to split into 2 single-line cues on portrait');
+
+  // 4) Larger user fontSize (e.g. 52) tightens the visual char budget so lines still stay single-line
+  const largeFontAss = buildSubtitleAssText(
+    [
+      {
+        sentenceIndex: 1,
+        text: 'အဲ့ဒီကလေးတစ္ဆေလေးရဲ့ မျက်လုံးတွေက အမည်းရောင်ကြီးဖြစ်နေပြီး',
+        startSec: 0,
+        endSec: 4.0
+      }
+    ],
+    720,
+    1280,
+    'Burmese',
+    { style: 'box_black', fontSize: 52 }
+  );
+  const largeFontDialogues = largeFontAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  assert.equal(largeFontDialogues.length, 2, 'Expected larger fontSize=52 to tighten visual limit and split 40-visual-char cue');
+
+  // 5) Direct enforceNonOverlappingSubtitleTimeline handles unsorted & colliding intervals
+  const cleaned = enforceNonOverlappingSubtitleTimeline([
+    { sentenceIndex: 2, text: 'Second', startSec: 2.0, endSec: 4.0 },
+    { sentenceIndex: 1, text: 'First', startSec: 0.0, endSec: 2.3 }
+  ]);
+  assert.equal(cleaned.length, 2);
+  assert.equal(cleaned[0].text, 'First');
+  assert.ok(cleaned[0].endSec <= cleaned[1].startSec - 0.03);
+});
+
+test('POST /api/original-recap/run respects useWorkers=false sequential mode toggle', async () => {
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worker_toggle_test_'));
+  const fakeVideoPath = path.join(tmpDir, 'sample.mp4');
+  fs.writeFileSync(fakeVideoPath, Buffer.alloc(128, 1));
+
+  app.use(
+    '/api/original-recap',
+    createOriginalRecapRouter({
+      workerAdapters: {
+        probeVideo: async () => {
+          throw new Error('WORKER_POOL_SHOULD_NOT_BE_CALLED_WHEN_OFF');
+        }
+      }
+    })
+  );
+
+  const server = await new Promise<import('http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const addr = server.address() as { port: number };
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/original-recap/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoInput: fakeVideoPath,
+        useWorkers: false,
+        category: 'Movie / Series',
+        targetLanguage: 'Burmese',
+        scriptStyle: 'Fast Recap',
+        narrationTone: 'Dramatic',
+        targetLength: 'Short',
+        voiceId: 'Kore'
+      })
+    });
+    assert.equal(res.status, 202);
+    const json = (await res.json()) as { ok: boolean; jobId: string; useWorkers?: boolean };
+    assert.equal(json.ok, true);
+    assert.equal(json.useWorkers, false);
+
+    const statusRes = await fetch(
+      `http://127.0.0.1:${addr.port}/api/original-recap/status/${json.jobId}`
+    );
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { useWorkers?: boolean; logs?: string[] };
+    assert.equal(statusJson.useWorkers, false);
+    assert.ok(
+      !(statusJson.logs || []).some((l) => l.includes('Workers Enabled')),
+      'Sequential mode must not log Workers Enabled'
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Pro Director Flow restricts Admin Panel API Key Pool strictly to aungkyawbk96@gmail.com and isolates non-admin users to own keys', async () => {
+  // 1) Pure allowlist check
+  assert.equal(PRO_DIRECTOR_ADMIN_POOL_EMAIL, 'aungkyawbk96@gmail.com');
+  assert.equal(isProDirectorAdminPoolEmail('aungkyawbk96@gmail.com'), true);
+  assert.equal(isProDirectorAdminPoolEmail('  AungKyawBK96@Gmail.com  '), true);
+  assert.equal(isProDirectorAdminPoolEmail('someoneelse@gmail.com'), false);
+  assert.equal(isProDirectorAdminPoolEmail(''), false);
+  assert.equal(isProDirectorAdminPoolEmail(null), false);
+
+  // 2) Defense-in-depth inside executeOriginalRecapWithGeminiKeyPool when allowAdminPool=false
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'admin_pool_lock_test_'));
+  const poolFile = path.join(tmpDir, 'pool.json');
+  const seedPool = {
+    keys: [
+      {
+        id: 'admin_key_1',
+        provider: 'gemini',
+        label: 'Admin Secret Key #1',
+        apiKey: 'AIzaSyAdminSecretPoolKey00001',
+        maskedKey: 'AIza...0001',
+        enabled: true,
+        status: 'healthy',
+        cooldownUntil: 0,
+        usageCount: 0,
+        dailyUsageCount: 0,
+        dailyDateKey: '2026-11-30',
+        failoverCount: 0,
+        addedAt: Date.now()
+      }
+    ],
+    geminiCursor: 0,
+    groqCursor: 0,
+    totalFailovers: 0
+  };
+  fs.writeFileSync(poolFile, JSON.stringify(seedPool), 'utf8');
+
+  try {
+    // 2a) Non-admin without own key must fail immediately and NEVER touch Admin Pool or env key
+    let runnerCalled = false;
+    await assert.rejects(
+      () =>
+        executeOriginalRecapWithGeminiKeyPool(
+          async () => {
+            runnerCalled = true;
+            return 'should-not-run';
+          },
+          {
+            poolFilePath: poolFile,
+            envGeminiApiKey: 'AIzaSyServerEnvSecretKey00001',
+            allowAdminPool: false
+          }
+        ),
+      /Settings/i
+    );
+    assert.equal(runnerCalled, false);
+
+    // 2b) Non-admin with own key that hits 429 must NEVER fail over into Admin Pool or env key
+    const attemptedKeys: string[] = [];
+    await assert.rejects(
+      () =>
+        executeOriginalRecapWithGeminiKeyPool(
+          async (_ai, keyRec) => {
+            attemptedKeys.push(keyRec.apiKey);
+            throw new Error('429 RESOURCE_EXHAUSTED quota exceeded');
+          },
+          {
+            poolFilePath: poolFile,
+            envGeminiApiKey: 'AIzaSyServerEnvSecretKey00001',
+            userGeminiApiKeys: ['AIzaSyPublicUserOwnKey123456'],
+            allowAdminPool: false,
+            maxTransientRetriesPerKey: 0
+          }
+        ),
+      /429/
+    );
+    assert.deepEqual(attemptedKeys, ['AIzaSyPublicUserOwnKey123456']);
+
+    // 2c) Non-admin with working own key uses ONLY own key and does not mutate admin pool file
+    const ownKeyRes = await executeOriginalRecapWithGeminiKeyPool(
+      async (_ai, keyRec) => keyRec.apiKey,
+      {
+        poolFilePath: poolFile,
+        envGeminiApiKey: 'AIzaSyServerEnvSecretKey00001',
+        userGeminiApiKeys: ['AIzaSyPublicUserOwnKey123456'],
+        allowAdminPool: false
+      }
+    );
+    assert.equal(ownKeyRes.result, 'AIzaSyPublicUserOwnKey123456');
+    const poolAfterNonAdmin = JSON.parse(fs.readFileSync(poolFile, 'utf8'));
+    assert.equal(poolAfterNonAdmin.keys[0].usageCount, 0);
+
+    // 2d) Admin (allowAdminPool=true) uses and rotates Admin Panel pool keys without needing own key
+    const adminPoolRes = await executeOriginalRecapWithGeminiKeyPool(
+      async (_ai, keyRec) => keyRec.apiKey,
+      {
+        poolFilePath: poolFile,
+        allowAdminPool: true
+      }
+    );
+    assert.equal(adminPoolRes.result, 'AIzaSyAdminSecretPoolKey00001');
+
+    // 3) Router server-side session enforcement across /key-access, /run, /workers/run, /tts-preview
+    const express = (await import('express')).default;
+    const app = express();
+    app.use(express.json());
+    const fakeVideoPath = path.join(tmpDir, 'sample.mp4');
+    fs.writeFileSync(fakeVideoPath, Buffer.alloc(128, 1));
+
+    app.use(
+      '/api/original-recap',
+      createOriginalRecapRouter({
+        resolveAuthenticatedUser: (req) => {
+          const tok = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+          if (tok === 'admin-token') {
+            return { userId: 'u_admin', email: 'aungkyawbk96@gmail.com', name: 'Admin Owner' };
+          }
+          if (tok === 'public-token') {
+            return { userId: 'u_pub', email: 'publicuser@gmail.com', name: 'Public User' };
+          }
+          return null;
+        }
+      })
+    );
+
+    const server = await new Promise<import('http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const { port } = server.address() as { port: number };
+      const base = `http://127.0.0.1:${port}/api/original-recap`;
+
+      // 3a) /key-access check
+      const adminAccess = (await (
+        await fetch(`${base}/key-access`, { headers: { Authorization: 'Bearer admin-token' } })
+      ).json()) as { canUseAdminPool: boolean; requiresOwnApiKey: boolean };
+      assert.equal(adminAccess.canUseAdminPool, true);
+      assert.equal(adminAccess.requiresOwnApiKey, false);
+
+      const pubAccess = (await (
+        await fetch(`${base}/key-access`, { headers: { Authorization: 'Bearer public-token' } })
+      ).json()) as { canUseAdminPool: boolean; requiresOwnApiKey: boolean };
+      assert.equal(pubAccess.canUseAdminPool, false);
+      assert.equal(pubAccess.requiresOwnApiKey, true);
+
+      const anonAccess = (await (await fetch(`${base}/key-access`)).json()) as {
+        canUseAdminPool: boolean;
+      };
+      assert.equal(anonAccess.canUseAdminPool, false);
+
+      // 3b) Public user WITHOUT own key -> HTTP 403 on /run, /workers/run, and Gemini /tts-preview
+      const pubRunDenied = await fetch(`${base}/run`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer public-token'
+        },
+        body: JSON.stringify({
+          videoInput: fakeVideoPath,
+          email: 'aungkyawbk96@gmail.com', // forged body field must be ignored!
+          billingMode: 'credit' // forged credit mode must also not grant pool access
+        })
+      });
+      assert.equal(pubRunDenied.status, 403);
+      assert.equal(((await pubRunDenied.json()) as { code?: string }).code, 'OWN_API_KEY_REQUIRED');
+
+      const pubWorkersDenied = await fetch(`${base}/workers/run`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer public-token'
+        },
+        body: JSON.stringify({ videoInput: fakeVideoPath })
+      });
+      assert.equal(pubWorkersDenied.status, 403);
+
+      const pubTtsDenied = await fetch(`${base}/tts-preview`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer public-token'
+        },
+        body: JSON.stringify({ voiceId: 'Kore', targetLanguage: 'Burmese' })
+      });
+      assert.equal(pubTtsDenied.status, 403);
+
+      // 3c) Public user WITH own Gemini API key -> accepted (202) in Own Key mode
+      const pubRunAllowed = await fetch(`${base}/run`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer public-token',
+          'x-user-gemini-api-key': 'AIzaSyPublicUserOwnKey123456'
+        },
+        body: JSON.stringify({ videoInput: fakeVideoPath, useWorkers: false })
+      });
+      assert.equal(pubRunAllowed.status, 202);
+
+      // 3d) Admin Gmail (aungkyawbk96@gmail.com) WITHOUT own key -> accepted (202) with Admin Pool Auto-Rotate
+      const adminRunAllowed = await fetch(`${base}/run`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-token'
+        },
+        body: JSON.stringify({ videoInput: fakeVideoPath, useWorkers: false })
+      });
+      assert.equal(adminRunAllowed.status, 202);
+      const adminRunJson = (await adminRunAllowed.json()) as { jobId: string };
+      const adminStatus = (await (await fetch(`${base}/status/${adminRunJson.jobId}`)).json()) as {
+        logs?: string[];
+      };
+      assert.ok(
+        (adminStatus.logs || []).some((l) => l.includes('Admin Pool Auto-Rotate')),
+        'Admin Gmail run must log Admin Pool Auto-Rotate mode'
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
+
+
+

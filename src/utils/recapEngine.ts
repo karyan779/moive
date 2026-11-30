@@ -15,6 +15,7 @@ export type VoiceGender =
   | 'zephyr';
 export type CreditPlanId = 'free' | 'starter-pack' | 'creator-pro' | 'creator-pro-max';
 export type ScriptStyleId = 'narrator' | 'natural' | 'hybrid' | 'drama' | 'casual' | 'news' | 'none';
+export type RecapNarrationToneId = 'Documentary' | 'Natural' | 'Dramatic';
 export type LongFormStyleId = 'educational' | 'dramatic' | 'listicle' | 'documentary' | 'morris';
 export type AspectRatioMode = 'original' | '9:16' | '16:9' | '1:1' | '4:5';
 export type FramingFitMode = 'pad' | 'crop';
@@ -31,18 +32,7 @@ export type BurmeseFontStyle =
   | 'Noto_Sans_Bold'
   | 'TharLon_Classic'
   | 'A15_Innwa'
-  | 'Z06-Walone'
-  | 'Myanmar_Tagu'
-  | 'Myanmar_Waso'
-  | 'Myanmar_Khyay'
-  | 'Myanmar_Sabae'
-  | 'Myanmar_Gantgaw'
-  | 'Myanmar_Yinmar'
-  | 'Myanmar_Angoun'
-  | 'Myanmar_Square'
-  | 'Cherry_Unicode'
-  | 'Myanmar_Sagar'
-  | 'Noto_Serif_Black';
+  | 'Z06-Walone';
 
 export const FREE_DAILY_VIDEO_LIMIT = 5; // 5 free videos per day
 export const FREE_MAX_DURATION_SEC = 160; // 2:40 minutes (160s) max per free video
@@ -61,6 +51,7 @@ export interface SubtitleOverlayConfig {
   style: SubtitleStyleMode;
   fontStyle: BurmeseFontStyle;
   subtitleLanguage?: TargetLanguageCode;
+  boxColor?: string;
   x: number; // 0..100 center x
   y: number; // 0..100 center y
   fontSize: number; // 16..68 (default 44 -> 100%)
@@ -244,6 +235,7 @@ export interface RecapJobRecord {
   mode: RecapMode;
   translateAudio?: TranslateAudioMode;
   scriptStyle: ScriptStyleId;
+  narrationTone?: RecapNarrationToneId;
   targetLanguage: TargetLanguageCode;
   voiceGender: VoiceGender;
   aspectRatio: AspectRatioMode;
@@ -252,6 +244,7 @@ export interface RecapJobRecord {
   renderedBlobUrl?: string;
   audioBase64?: string;
   scriptText: string;
+  masterBlueprint?: string;
   sourceTranscript?: string;
   systemPromptUsed: string;
   cues: SubtitleCue[];
@@ -508,6 +501,98 @@ CRITICAL DOCUMENTARY SYNC RULES:
 3. OUTPUT SCHEMA: Return JSON with { title, scriptText, cues: [{ start_ms, end_ms, text }], highlight_clips: [{ start_ms, end_ms, label }] }.`
   }
 };
+
+export interface RecapNarrationToneDefinition {
+  id: RecapNarrationToneId;
+  labelEn: string;
+  labelMy: string;
+  descriptionMy: string;
+  prompt: string;
+}
+
+export const NARRATION_TONE_OPTIONS: readonly RecapNarrationToneDefinition[] = [
+  {
+    id: 'Dramatic',
+    labelEn: 'Dramatic',
+    labelMy: 'ဆွဲဆောင်ပြင်းထန် (Dramatic)',
+    descriptionMy: 'အစမှာ Hook ပြင်းပြင်းနဲ့ ဇာတ်ရှိန်မြင့်မြင့် ဆွဲဆောင်ပြောပြမယ့် လေသံ။',
+    prompt:
+      'NARRATION TONE: High-retention dramatic recap narrator! Open with a strong hook and maintain crisp pacing.'
+  },
+  {
+    id: 'Natural',
+    labelEn: 'Natural',
+    labelMy: 'သဘာဝ စကားပြော (Natural)',
+    descriptionMy: 'နွေးထွေးပြီး သဘာဝကျတဲ့ လူတစ်ယောက် ဇာတ်လမ်းပြောပြသလို စကားပြောလေသံ။',
+    prompt: 'NARRATION TONE: Warm, natural, conversational storyteller.'
+  },
+  {
+    id: 'Documentary',
+    labelEn: 'Documentary',
+    labelMy: 'မှတ်တမ်းရုပ်ရှင် (Documentary)',
+    descriptionMy: 'လေးနက်တည်ငြိမ်ပြီး အကြောင်းအကျိုး ရှင်းလင်းတင်ဆက်တဲ့ မှတ်တမ်းရုပ်ရှင်လေသံ။',
+    prompt: 'NARRATION TONE: Deep, authoritative, insightful documentary narrator.'
+  }
+];
+
+export const ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES: Record<ScriptStyleId, string> = {
+  narrator:
+    'Use short, energetic narration. Move quickly from one important event to the next. Remove repeated explanations and minor details. Open with a strong hook and maintain crisp pacing.',
+  natural:
+    'Use smooth, conversational narration. Connect events naturally with simple transitions. Balance speed and explanation. Avoid sounding like a list of events.',
+  hybrid:
+    'Use mostly narration with occasional short dialogue-style lines. Do not copy long source dialogue. Only use dialogue-like wording when the visual or audio clearly supports it. Keep the narrator’s voice dominant.',
+  drama:
+    'Use cinematic but factual narration. Build curiosity, tension, and emotional progression. Do not exaggerate facts or invent inner thoughts.',
+  casual:
+    'Use modern, concise, casual spoken language. Keep the tone energetic and relatable. Avoid excessive slang, forced memes, and emojis. Do not sacrifice factual accuracy for humor.',
+  news:
+    'Use a neutral, direct, information-first tone. Prioritize who, what, when, where, why, and the result. Avoid emotional exaggeration and unsupported claims.',
+  none:
+    'Use calm, informative, observational narration. Explain context and cause-and-effect clearly. Avoid clickbait language and unsupported dramatic claims.'
+};
+
+export function resolveRecapNarrationToneDef(
+  tone?: string
+): RecapNarrationToneDefinition {
+  const norm = String(tone || '').trim().toLowerCase();
+  return (
+    NARRATION_TONE_OPTIONS.find((t) => t.id.toLowerCase() === norm) ||
+    NARRATION_TONE_OPTIONS[0]
+  );
+}
+
+/**
+ * Combines the Recap Studio base prompt with Original Recap Auto Flow's Script Style directives,
+ * Narration Tone (Documentary / Natural / Dramatic), and structured Master Story Blueprint +
+ * Main Spoken Script workflow.
+ */
+export function buildEnhancedRecapSystemPrompt(params: {
+  scriptStyle: ScriptStyleId;
+  narrationTone?: RecapNarrationToneId;
+  targetLanguage?: TargetLanguageCode;
+}): string {
+  const styleDef = SCRIPT_STYLE_PROMPTS[params.scriptStyle] || SCRIPT_STYLE_PROMPTS.narrator;
+  const originalStyleGuide =
+    ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES[params.scriptStyle] ||
+    ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES.natural;
+  const toneDef = resolveRecapNarrationToneDef(params.narrationTone);
+  const isBurmese = !params.targetLanguage || params.targetLanguage === 'my';
+
+  return `${styleDef.systemPrompt}
+
+ORIGINAL RECAP AUTO FLOW — ENHANCED SCRIPT ARCHITECTURE:
+- SCRIPT STYLE DIRECTIVE (${styleDef.labelEn}): ${originalStyleGuide}
+- ${toneDef.prompt}
+- STAGE A · MASTER STORY BLUEPRINT (masterBlueprint): First synthesize a tight chronological Master Story Blueprint (premise, main characters, key turning points, climax, and resolution) grounded 100% in actual observed video frames, on-screen text, and audio — zero invented events.
+- STAGE B · MAIN SPOKEN SCRIPT (scriptText): Write one cohesive, smooth Main Spoken Script flowing directly from your Master Story Blueprint in the exact selected Script Style and Narration Tone.${
+    isBurmese
+      ? ' Use 100% authentic spoken Burmese (စကားပြောဟန်), strictly avoid stiff literary words ("သည်", "၏", "၌", "၍", "မည်"), and vary natural spoken sentence endings.'
+      : ''
+  }
+- STAGE C · SYNCED TIMELINE CUES (cues): Break the Main Spoken Script into clean chronological millisecond cues [start_ms, end_ms] synced 1-to-1 to the video timeline with zero duplicate sentences.
+- Return valid JSON containing: { "title", "masterBlueprint", "scriptText", "cues": [{ "start_ms", "end_ms", "text" }], "highlight_clips": [{ "start_ms", "end_ms", "label" }] }.`;
+}
 
 export const LONG_FORM_STYLE_PROMPTS: Record<LongFormStyleId, { label: string; prompt: string }> = {
   educational: {
@@ -949,172 +1034,6 @@ export function formatTimedSttSegments(
     .join('\n');
 }
 
-export interface TimedSttSegmentInput {
-  start?: unknown;
-  end?: unknown;
-  text?: unknown;
-}
-
-export interface TimedSttWordInput {
-  word?: unknown;
-  start?: unknown;
-  end?: unknown;
-}
-
-/**
- * Splits Whisper STT output into clean, individual single-turn utterances with crisp speech-end
- * boundaries instead of long multi-sentence / back-to-back chained blocks:
- * - When word-level timestamps (`words[]`) are present, splits on spoken pauses >= 300ms,
- *   sentence-ending punctuation, or long clause breaks and locks end time tightly to lastWord.end.
- * - When only segment-level timestamps exist, splits multi-sentence segments cleanly with a
- *   brief 120ms clear gap between turns so subtitles never stay continuously glued together.
- */
-export function splitWhisperSegmentsIntoUtterances(
-  segments: TimedSttSegmentInput[] | undefined | null,
-  words?: TimedSttWordInput[] | undefined | null
-): Array<{ start: number; end: number; text: string }> {
-  const validWords = Array.isArray(words)
-    ? words
-        .map((w) => ({
-          word: typeof w?.word === 'string' ? w.word.trim() : '',
-          start: Number(w?.start),
-          end: Number(w?.end)
-        }))
-        .filter((w) => w.word.length > 0 && Number.isFinite(w.start) && Number.isFinite(w.end))
-    : [];
-
-  if (validWords.length >= 2) {
-    const utterances: Array<{ start: number; end: number; text: string }> = [];
-    let bufWords: Array<{ word: string; start: number; end: number }> = [];
-
-    const joinWordsClean = (list: Array<{ word: string }>) => {
-      let out = '';
-      for (const item of list) {
-        const token = item.word;
-        if (!out) {
-          out = token;
-          continue;
-        }
-        const prevChar = out[out.length - 1];
-        const nextChar = token[0];
-        const isCjkOrPunct =
-          /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F\u1000-\u109F]/.test(prevChar) &&
-          /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F\u1000-\u109F]/.test(nextChar);
-        const isClosingPunct = /^[,.;:!?。，、！？…]/.test(token);
-        out += isCjkOrPunct || isClosingPunct ? token : ` ${token}`;
-      }
-      return out.trim();
-    };
-
-    const flush = (nextWordStart?: number) => {
-      if (bufWords.length === 0) return;
-      const text = joinWordsClean(bufWords);
-      const start = Math.max(0, bufWords[0].start);
-      let end = Math.max(start + 0.25, bufWords[bufWords.length - 1].end + 0.06);
-      if (typeof nextWordStart === 'number' && Number.isFinite(nextWordStart) && nextWordStart > start + 0.28) {
-        // Guarantee a crisp visual clear gap (~110ms) before the next utterance begins
-        end = Math.min(end, Math.max(start + 0.24, nextWordStart - 0.11));
-      }
-      if (text) {
-        utterances.push({ start, end, text });
-      }
-      bufWords = [];
-    };
-
-    for (let i = 0; i < validWords.length; i++) {
-      const cur = validWords[i];
-      const next = i + 1 < validWords.length ? validWords[i + 1] : null;
-      bufWords.push(cur);
-
-      const currentText = joinWordsClean(bufWords);
-      const currentDur = cur.end - bufWords[0].start;
-      const pauseToNext = next ? next.start - cur.end : 99;
-      const endsSentence = /[。！？!?…]$/.test(cur.word);
-      const endsClause = /[，,、;；]$/.test(cur.word);
-      const hasCjk = /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(currentText);
-      const tooLongAtClause =
-        endsClause && ((hasCjk && currentText.length >= 12) || (!hasCjk && bufWords.length >= 7) || currentDur >= 2.2);
-      const hardLengthCap =
-        (hasCjk && currentText.length >= 22) || (!hasCjk && bufWords.length >= 12) || currentDur >= 3.4;
-
-      if (!next || pauseToNext >= 0.30 || endsSentence || tooLongAtClause || hardLengthCap) {
-        flush(next?.start);
-      }
-    }
-    flush();
-    if (utterances.length > 0) return utterances;
-  }
-
-  if (!Array.isArray(segments) || segments.length === 0) return [];
-  const out: Array<{ start: number; end: number; text: string }> = [];
-  for (const s of segments) {
-    const start = Number(s?.start);
-    const end = Number(s?.end);
-    const text = typeof s?.text === 'string' ? s.text.trim() : '';
-    if (!text) continue;
-    const safeStart = Number.isFinite(start) ? Math.max(0, start) : 0;
-    const safeEnd = Number.isFinite(end) ? Math.max(safeStart + 0.25, end) : safeStart + 1.5;
-
-    // Split multi-sentence Whisper segments into separate utterances
-    let parts = text
-      .split(/(?<=[。！？!?])\s*|\r?\n+/)
-      .map((p) => p.trim())
-      .filter(Boolean);
-
-    // Also split overly long single-segment runs on clause commas so 2 speakers/clauses don't merge
-    const expanded: string[] = [];
-    for (const part of parts) {
-      const hasCjk = /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(part);
-      if ((hasCjk && part.length >= 22) || (!hasCjk && part.length >= 52)) {
-        const sub = part
-          .split(/(?<=[，,、])\s*/)
-          .map((p) => p.trim())
-          .filter(Boolean);
-        if (sub.length > 1) {
-          let acc = '';
-          for (const piece of sub) {
-            const candidate = acc ? `${acc} ${piece}` : piece;
-            if (acc && ((hasCjk && candidate.length > 18) || (!hasCjk && candidate.length > 42))) {
-              expanded.push(acc.replace(/[，,、]+$/, '').trim());
-              acc = piece;
-            } else {
-              acc = candidate;
-            }
-          }
-          if (acc) expanded.push(acc.replace(/[，,、]+$/, '').trim());
-          continue;
-        }
-      }
-      expanded.push(part);
-    }
-    parts = expanded.filter(Boolean);
-
-    if (parts.length <= 1) {
-      out.push({ start: safeStart, end: safeEnd, text: parts[0] || text });
-      continue;
-    }
-
-    const totalDur = Math.max(parts.length * 0.35, safeEnd - safeStart);
-    const totalWeight = Math.max(1, parts.reduce((sum, p) => sum + Math.max(3, p.length), 0));
-    const gapSec = 0.12;
-    const usableDur = Math.max(parts.length * 0.25, totalDur - gapSec * (parts.length - 1));
-    let curStart = safeStart;
-    for (let i = 0; i < parts.length; i++) {
-      const isLast = i === parts.length - 1;
-      const share = Math.max(0.28, usableDur * (Math.max(3, parts[i].length) / totalWeight));
-      const remainingMin = (parts.length - 1 - i) * (0.28 + gapSec);
-      const curEnd = isLast ? safeEnd : Math.min(safeEnd - remainingMin, curStart + share);
-      out.push({
-        start: curStart,
-        end: Math.max(curStart + 0.25, curEnd),
-        text: parts[i]
-      });
-      curStart = Math.min(safeEnd - 0.25, Math.max(curStart + 0.25, curEnd) + gapSec);
-    }
-  }
-  return out;
-}
-
 export function parseWorkersAiWhisperTimedResult(
   payload: unknown,
   maxSegments = 120,
@@ -1125,14 +1044,9 @@ export function parseWorkersAiWhisperTimedResult(
   const data = payload as {
     result?: {
       segments?: Array<{ start?: unknown; end?: unknown; text?: unknown }>;
-      words?: Array<{ word?: unknown; start?: unknown; end?: unknown }>;
     };
   };
-  const rawSegments = data.result?.segments;
-  const splitSegments = preciseMs
-    ? splitWhisperSegmentsIntoUtterances(rawSegments, data.result?.words)
-    : rawSegments;
-  return formatTimedSttSegments(splitSegments, plain, maxSegments, preciseMs);
+  return formatTimedSttSegments(data.result?.segments, plain, maxSegments, preciseMs);
 }
 
 export type SttProviderOrder = ('user_groq' | 'workers_ai' | 'groq_pool')[];
@@ -2136,346 +2050,27 @@ ${speakerRule}
   }
 
   const isCaptionsOnly = opts.translateAudio === 'captions-only';
-  const myanmarCaptionsEllipsisRule =
-    isCaptionsOnly && opts.targetLanguage === 'my'
-      ? `\n- BURMESE CAPTIONS-ONLY PAUSE STYLE: NEVER use the Burmese little section mark "၊" or commas between Burmese words/clauses; whenever there is a spoken pause, hesitation, or mid-line break, write three dots "..." instead (e.g. "မင်း...ဘာဖြစ်တယ်", "ငါ...မသိဘူး", "...ဒါပေမဲ့").`
-      : '';
   const myanmarStyleGuide =
     opts.targetLanguage === 'my'
-      ? `\n- NATURAL BURMESE MOVIE DIALOGUE (100% PURE BURMESE ONLY & ACCURATE CONTEXTUAL MEANING!): Translate like professional Burmese cinema/drama subtitles & dubbing (using natural spoken pronouns like ငါ/မင်း, ကျွန်တော်/ခင်ဗျား/ရှင် matching character relationships, emotion, anger, romance, or urgency). ALWAYS translate the TRUE INTENDED MEANING, idioms, and conversational nuance of the whole sentence in context — NEVER translate words mechanically one-by-one into awkward or wrong Burmese meanings! If an STT transcript has homophone typos, ALWAYS trust the actual spoken audio and burned-in on-screen dialogue subtitles as truth. NEVER leave ANY untranslated Chinese (汉字), Korean (한글), Japanese, or Thai words inside Burmese cue.text! Every single word MUST be translated completely into Burmese (e.g. "哎呀，到家了宝宝，下车" -> "အိုက်ယား...အိမ်ရောက်ပြီ ဘေဘီ...ကားပေါ်ကဆင်းတော့", NEVER "အိုက်ယား...到家了宝宝...下车")!\n- STRICT "哎呀" (Āiyā) RULE: ONLY when a speaker literally says "哎呀" (Āiyā), translate that exact word as "အိုက်ယား". DO NOT use "အိုက်ယား" for any other exclamation or line (such as "啊", "啊呀", "哎哟", "哇", "哦", "天啊", "糟糕", "喂", "嘿", "哼", "嗯", or normal dialogue) — translate all other exclamations and sentences normally into natural Burmese!${myanmarCaptionsEllipsisRule}`
+      ? `\n- NATURAL BURMESE MOVIE DIALOGUE: Translate like professional Burmese cinema/drama subtitles & dubbing (using natural spoken pronouns like ငါ/မင်း, ကျွန်တော်/ခင်ဗျား/ရှင် matching character relationships, emotion, anger, romance, or urgency — NEVER stiff dictionary/word-for-word translation).\n- STRICT "哎呀" (Āiyā) RULE: ONLY when a speaker literally says "哎呀" (Āiyā), translate that exact word as "အိုက်ယား". DO NOT use "အိုက်ယား" for any other exclamation or line (such as "啊", "啊呀", "哎哟", "哇", "哦", "天啊", "糟糕", "喂", "嘿", "哼", "嗯", or normal dialogue) — translate all other exclamations and sentences normally into natural Burmese!`
       : '';
   const speakerNote = isCaptionsOnly
-    ? `\n- STRICT ONE SPEAKER & ONE SENTENCE PER CUE (NEVER MERGE OR CHAIN CONTINUOUSLY!): Whenever a different person starts speaking (Speaker A finishes -> Speaker B replies), you MUST end Speaker A's cue the EXACT millisecond Speaker A stops talking and create a BRAND NEW separate cue object in cues[] for Speaker B with Speaker B's own exact start_ms and end_ms! Leave a clean uncaptioned gap between speaker turns — NEVER stretch Speaker A's end_ms up to Speaker B's start_ms and NEVER combine two speakers' lines, a question + its answer, or two sentences into one continuous subtitle cue (NEVER write "- Line A - Line B" or "Line A? Line B" in a single cue).`
+    ? `\n- STRICT ONE SPEAKER & ONE SENTENCE PER CUE (NEVER MERGE TWO SPEAKERS!): Whenever a different person starts speaking (Speaker A finishes -> Speaker B replies), you MUST end Speaker A's cue and create a BRAND NEW separate cue object in cues[] for Speaker B with Speaker B's own exact start_ms and end_ms! NEVER combine two speakers' lines, a question + its answer, or two sentences into one continuous subtitle cue (NEVER write "- Line A - Line B" or "Line A? Line B" in a single cue).`
     : opts.speakerDiarization
       ? `\n- SPEAKER TURNS: Start a new cue whenever the speaker changes.`
       : '';
   const zeroSkipRule = isCaptionsOnly
-    ? `\n- AUDIO SPEECH ONLY — STRICTLY NO ON-SCREEN TIME-SKIP CARDS OR NARRATOR FILLER: Subtitle ONLY actual spoken human dialogue heard in the audio track! NEVER translate or invent on-screen intertitle/time-skip cards (such as "10 minutes later" / "10分钟后" / "10 မိနစ်ကြာပြီးသောအခါ", "1 hour later" / "၁ နာရီကြာပြီးသောအခါ", "the next day", chapter titles, logos, or silent visual descriptions). If nobody is speaking during a scene or title card, output ZERO cues for that silent interval!\n- ZERO-SKIP 100% DIALOGUE COVERAGE (MANDATORY): Translate EVERY SINGLE spoken sentence, quick reply, whisper, and short 1–3 word spoken reaction (such as "等等", "什么?", "快走", "好") at the exact moment the voice speaks!`
+    ? `\n- ZERO-SKIP 100% DIALOGUE COVERAGE (MANDATORY): Translate EVERY SINGLE spoken sentence, quick reply, whisper, and short 1–3 word reaction (such as "等等", "什么?", "快走", "好") from 0ms to the final second! NEVER skip, drop, compress, or summarize away ANY line from the audio, timestamped transcript, or burned-in on-screen subtitles.`
     : '';
 
   return `You are TTAK MOVIE RECAP's Senior Cinematic Movie Dialogue Translator (${isCaptionsOnly ? 'Subtitles / Captions-Only Mode' : 'Voice Dubbing Mode'}).
-TASK: Translate the characters' ACTUAL SPOKEN DIALOGUE line-by-line into 100% pure ${langLabel} (ZERO untranslated source-language characters!), synchronized tightly to the exact moments each line is spoken in the video.
+TASK: Translate the characters' ACTUAL SPOKEN DIALOGUE line-by-line into ${langLabel}, synchronized tightly to the exact moments each line is spoken in the video.
 CRITICAL ANTI-RECAP RULES (MUST OBEY):
-1. DIRECT DIALOGUE TRANSLATION ONLY — NOT A MOVIE RECAP: Translate ONLY what the characters are physically speaking aloud in first/second person into 100% ${langLabel}!
-2. STRICTLY FORBIDDEN RECAP & TIME-SKIP PHRASES: NEVER write third-person movie recap narrator commentary or time-jump captions such as "10 မိနစ်ကြာပြီးသောအခါ", "မိနစ်ကြာပြီးသောအခါ", "နာရီကြာပြီးသောအခါ", "ဒီဇာတ်ကားထဲမှာ", "အဲဒီအချိန်မှာပဲ", "နောက်ဆုံးမှာတော့", "ကောင်လေးက", "မင်းသားက", or summarizing scenes from the outside!
-3. EXACT SPEECH TIMING: Match each cue's start_ms and end_ms directly to the exact moment THAT ONE speaker starts and stops speaking that single line in the audio. Keep truly silent/music-only gaps uncaptioned instead of inventing filler narration.${zeroSkipRule}${myanmarStyleGuide}${speakerNote}
+1. DIRECT DIALOGUE TRANSLATION ONLY — NOT A MOVIE RECAP: Translate what the characters are saying in first/second person as if they are speaking on screen!
+2. STRICTLY FORBIDDEN RECAP PHRASES: NEVER write third-person movie recap narrator commentary such as "ဒီဇာတ်ကားထဲမှာ", "အဲဒီအချိန်မှာပဲ", "နောက်ဆုံးမှာတော့", "ကောင်လေးက", "မင်းသားက", or summarizing scenes from the outside!
+3. EXACT SPEECH TIMING: Match each cue's start_ms and end_ms directly to the exact moment THAT ONE speaker starts and stops speaking that single line. Keep truly silent/music-only gaps uncaptioned instead of inventing filler narration.${zeroSkipRule}${myanmarStyleGuide}${speakerNote}
 4. ${isCaptionsOnly ? 'ONE SHORT LINE PER SPEAKER TURN: Each cue MUST hold ONLY ONE speaker\'s single short utterance (1 to 10 words, max ~46 characters, typically 0.5s–2.5s). Split every speaker change and every back-and-forth reply into its own separate timed cue!' : 'SPEAKABLE DUBBING PHRASES: Match translated phrase duration (~2.0s–3.4s, 5–11 words) cleanly to the speaker window so AI dubbed voices sync naturally with the scene.'}
 5. OUTPUT SCHEMA: Return JSON { title, scriptText, cues: [{ start_ms, end_ms, text }], highlight_clips: [] }.`;
-}
-
-const CAPTIONS_ONLY_HALLUCINATED_RECAP_REGEX =
-  /^(?:[\s"'「“(\[\-—….]*(?:(?:\d+|[၀-၉]+|တစ်|နှစ်|သုံး|လေး|ငါး|ဆယ်|နာရီ|ရက်|လ|နှစ်|အချိန်|ခဏ)\s*(?:စက္ကန့်|မိနစ်|မီနစ်|နာရီ|ရက်|လ|နှစ်)\s*(?:ကြာပြီး(?:သောအခါ|နောက်|တဲ့အခါ)|အကြာ(?:မှာ|တွင်))|(?:\d+|one|two|three|five|ten|twenty|thirty|a few)\s*(?:seconds?|minutes?|hours?|days?|months?|years?)\s+later|the\s+next\s+(?:day|morning)|အဲဒီအချိန်မှာပဲ|နောက်ဆုံးမှာတော့|ဒီဇာတ်ကား(?:ထဲမှာ|မှာ)|ဇာတ်လမ်း(?:အစ|အဆုံး))[\s.,!?။၊…"'」”)\]]*)$/i;
-
-const CAPTIONS_ONLY_TIME_SKIP_PREFIX_REGEX =
-  /(?:^|[\s…])(?:\d+|[၀-၉]+)\s*(?:မိနစ်|မီနစ်|နာရီ|ရက်|နှစ်)\s*(?:ကြာပြီးသောအခါ|ကြာပြီးနောက်)(?:[\s.,!?။၊…]*$)/i;
-
-/**
- * Filters out hallucinated movie-recap time-skip intertitles (e.g. "10 မိနစ်ကြာပြီးသောအခါ",
- * "10 minutes later") and standalone third-person recap narrator lines from Captions-Only
- * dialogue cues while preserving all genuine spoken character dialogue.
- */
-export function sanitizeCaptionsOnlyDialogueCues(cues: SubtitleCue[]): SubtitleCue[] {
-  if (!Array.isArray(cues) || cues.length === 0) return [];
-  const kept = cues.filter((cue) => {
-    const text = String(cue?.text || '').trim();
-    if (!text) return false;
-    if (CAPTIONS_ONLY_HALLUCINATED_RECAP_REGEX.test(text)) return false;
-    if (CAPTIONS_ONLY_TIME_SKIP_PREFIX_REGEX.test(text) && text.length <= 42) return false;
-    return true;
-  });
-  return kept.map((cue, idx) => ({
-    ...cue,
-    id: `cue-${idx + 1}`
-  }));
-}
-
-export interface SpeechActivityInterval {
-  startMs: number;
-  endMs: number;
-}
-
-/**
- * Converts FFmpeg `silencedetect` stderr logs for an audio segment into exact millisecond
- * active-speech intervals `[startMs, endMs]` so Gemini Direct Captions-Only can lock every
- * subtitle cue directly to real spoken audio instead of drifting or hallucinating during silence.
- */
-export function parseFfmpegSilenceDetectToSpeechIntervals(
-  ffmpegStderr: string,
-  segmentDurationSec: number
-): SpeechActivityInterval[] {
-  const totalMs = Math.max(0, Math.round(Number(segmentDurationSec || 0) * 1000));
-  if (totalMs <= 0) return [];
-  const raw = String(ffmpegStderr || '');
-  const events: Array<{ type: 'start' | 'end'; ms: number }> = [];
-  const regex = /silence_(start|end):\s*([0-9]+(?:\.[0-9]+)?)/g;
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(raw)) !== null) {
-    const type = m[1] === 'start' ? 'start' : 'end';
-    const ms = Math.max(0, Math.min(totalMs, Math.round(Number(m[2]) * 1000)));
-    events.push({ type, ms });
-  }
-  if (events.length === 0) {
-    return [{ startMs: 0, endMs: totalMs }];
-  }
-
-  const silences: Array<{ startMs: number; endMs: number }> = [];
-  let openStart: number | null = null;
-  for (const ev of events) {
-    if (ev.type === 'start') {
-      if (openStart === null) openStart = ev.ms;
-    } else {
-      const s = openStart !== null ? openStart : 0;
-      if (ev.ms > s) silences.push({ startMs: s, endMs: ev.ms });
-      openStart = null;
-    }
-  }
-  if (openStart !== null && openStart < totalMs) {
-    silences.push({ startMs: openStart, endMs: totalMs });
-  }
-
-  const speech: SpeechActivityInterval[] = [];
-  let cursor = 0;
-  for (const sil of silences) {
-    if (sil.startMs - cursor >= 250) {
-      speech.push({ startMs: cursor, endMs: sil.startMs });
-    }
-    cursor = Math.max(cursor, sil.endMs);
-  }
-  if (totalMs - cursor >= 250) {
-    speech.push({ startMs: cursor, endMs: totalMs });
-  }
-  return speech;
-}
-
-export function formatSpeechIntervalsGuide(intervals: SpeechActivityInterval[]): string {
-  if (!Array.isArray(intervals) || intervals.length === 0) return '';
-  const fmt = (ms: number) => {
-    const sec = ms / 1000;
-    const mins = Math.floor(sec / 60);
-    const rem = (sec - mins * 60).toFixed(2).padStart(5, '0');
-    return `${String(mins).padStart(2, '0')}:${rem}`;
-  };
-  return intervals
-    .slice(0, 45)
-    .map((iv) => `[${fmt(iv.startMs)} - ${fmt(iv.endMs)}] (${iv.startMs}ms - ${iv.endMs}ms) Audio active`)
-    .join('\n');
-}
-
-/**
- * Tightens Captions-Only subtitle cues (especially Whisper-locked cues) so subtitles do NOT stay
- * glued together continuously across silent pauses or back-to-back speaker turns:
- * 1) If FFmpeg active-speech intervals are available and a cue's `end_ms` stretches past the end
- *    of the spoken interval it started in (trailing silence bloat), trims `end_ms` to speech end + 120ms.
- * 2) Caps overly stretched short utterances that linger across multi-second silence.
- * 3) Ensures a crisp clear-screen breath gap (`>= 100ms`) between consecutive cues whenever the
- *    previous cue has enough duration (`>= 520ms`) so each spoken line visibly appears and clears!
- */
-export function tightenCaptionsOnlyCuePauses(
-  cues: SubtitleCue[],
-  speechIntervals: SpeechActivityInterval[] = [],
-  totalDurationSec?: number
-): SubtitleCue[] {
-  if (!Array.isArray(cues) || cues.length === 0) return [];
-  const totalMs =
-    typeof totalDurationSec === 'number' && Number.isFinite(totalDurationSec) && totalDurationSec > 0
-      ? Math.round(totalDurationSec * 1000)
-      : Math.max(...cues.map((c) => Number(c.end_ms) || 0), 4000);
-
-  const tightened = cues.map((cue) => {
-    const startMs = Math.max(0, Math.round(Number(cue.start_ms) || 0));
-    let endMs = Math.min(totalMs, Math.max(startMs + 320, Math.round(Number(cue.end_ms) || startMs + 1200)));
-
-    // 1) Trim trailing silence bloat using FFmpeg detected speech intervals when the cue covers
-    //    only a single active speech burst and then stretches >= 450ms into silence.
-    if (Array.isArray(speechIntervals) && speechIntervals.length > 0) {
-      const overlapping = speechIntervals.filter(
-        (iv) => Math.min(endMs, iv.endMs) - Math.max(startMs, iv.startMs) >= 180
-      );
-      if (overlapping.length >= 1) {
-        const lastActiveEnd = overlapping[overlapping.length - 1].endMs;
-        if (endMs - lastActiveEnd >= 450 && lastActiveEnd + 120 >= startMs + 380) {
-          endMs = Math.min(endMs, lastActiveEnd + 120);
-        }
-      }
-    }
-
-    // 2) Cap extreme trailing linger on short utterances (e.g. 12-char cue stretched to 5.5s)
-    const textLen = String(cue.text || '').trim().length;
-    const naturalMaxMs = Math.max(1650, Math.min(4200, 950 + textLen * 85));
-    if (endMs - startMs > naturalMaxMs) {
-      endMs = startMs + naturalMaxMs;
-    }
-
-    return {
-      ...cue,
-      start_ms: startMs,
-      end_ms: Math.min(totalMs, Math.max(startMs + 300, endMs))
-    };
-  });
-
-  // 3) Guarantee a crisp visual clear-screen gap (>= 150ms) between consecutive spoken turns
-  //    so subtitles visibly clear after each speaker instead of staying continuously stuck together.
-  const minClearGapMs = 150;
-  for (let i = 0; i < tightened.length - 1; i++) {
-    const cur = tightened[i];
-    const next = tightened[i + 1];
-    const gap = next.start_ms - cur.end_ms;
-    if (gap < minClearGapMs) {
-      const targetEnd = next.start_ms - minClearGapMs;
-      if (targetEnd - cur.start_ms >= 380) {
-        cur.end_ms = targetEnd;
-      } else if (next.start_ms - cur.start_ms >= 360) {
-        cur.end_ms = Math.max(cur.start_ms + 280, next.start_ms - 90);
-      }
-    }
-  }
-
-  return tightened.map((c, idx) => ({ ...c, id: `cue-${idx + 1}` }));
-}
-
-/**
- * Snaps Gemini Captions-Only subtitle cues onto millisecond-accurate Whisper speech-turn anchors
- * whenever a cue clearly corresponds 1-to-1 with a real spoken utterance anchor (within <= 950ms).
- * Keeps Gemini's superior multimodal Burmese translation (female "ရှင်" voice detection + burned-in
- * subtitle reading) while locking start_ms/end_ms directly to the exact voice onset & offset!
- */
-export function snapGeminiCaptionsToSpeechAnchors(
-  cues: SubtitleCue[],
-  anchorTranscript: string | undefined | null,
-  totalDurationSec: number
-): SubtitleCue[] {
-  if (!Array.isArray(cues) || cues.length === 0) return [];
-  if (!anchorTranscript || typeof anchorTranscript !== 'string' || !anchorTranscript.trim()) {
-    return cues;
-  }
-  const anchors = parseTimedSttTranscriptToCues(anchorTranscript, totalDurationSec);
-  if (anchors.length === 0) return cues;
-
-  const totalMs = Math.max(
-    1000,
-    Math.round((Number.isFinite(totalDurationSec) && totalDurationSec > 0 ? totalDurationSec : 30) * 1000)
-  );
-  const usedAnchors = new Set<number>();
-
-  // Greedy chronological 1-to-1 anchor matching within 950ms onset/midpoint tolerance
-  const snapped: SubtitleCue[] = cues.map((cue) => {
-    const cStart = Math.max(0, Math.round(Number(cue.start_ms) || 0));
-    const cEnd = Math.max(cStart + 280, Math.round(Number(cue.end_ms) || cStart + 1200));
-    const cMid = (cStart + cEnd) / 2;
-
-    let bestIdx = -1;
-    let bestScore = Infinity;
-    for (let a = 0; a < anchors.length; a++) {
-      if (usedAnchors.has(a)) continue;
-      const anc = anchors[a];
-      const aMid = (anc.start_ms + anc.end_ms) / 2;
-      const startDiff = Math.abs(cStart - anc.start_ms);
-      const midDiff = Math.abs(cMid - aMid);
-      const overlap = Math.min(cEnd, anc.end_ms) - Math.max(cStart, anc.start_ms);
-      if (startDiff <= 950 || (overlap >= 180 && midDiff <= 850)) {
-        const score = startDiff * 0.65 + midDiff * 0.35;
-        if (score < bestScore) {
-          bestScore = score;
-          bestIdx = a;
-        }
-      }
-    }
-
-    if (bestIdx >= 0) {
-      usedAnchors.add(bestIdx);
-      const anc = anchors[bestIdx];
-      return {
-        ...cue,
-        start_ms: Math.max(0, Math.min(totalMs - 280, anc.start_ms)),
-        end_ms: Math.min(totalMs, Math.max(anc.start_ms + 280, anc.end_ms)),
-        originalText: cue.originalText || anc.text
-      };
-    }
-
-    return cue;
-  });
-
-  return normalizeDialogueSubtitleCues(snapped, totalDurationSec);
-}
-
-/**
- * Updates a single subtitle cue's editable text while keeping its exact millisecond timestamps intact.
- * Syncs `burmeseText` as well when editing in Burmese so language toggles and MP4 export use the user's edit.
- */
-export function updateSubtitleCueText(
-  cues: SubtitleCue[],
-  cueId: string,
-  newText: string,
-  activeSubtitleLang: TargetLanguageCode = 'my'
-): SubtitleCue[] {
-  if (!Array.isArray(cues) || cues.length === 0) return [];
-  return cues.map((cue) => {
-    if (cue.id !== cueId) return cue;
-    return {
-      ...cue,
-      text: newText,
-      burmeseText: activeSubtitleLang === 'my' ? newText : cue.burmeseText
-    };
-  });
-}
-
-/**
- * Deletes a single subtitle cue by ID without mutating remaining cues' timestamps.
- */
-export function deleteSubtitleCueById(cues: SubtitleCue[], cueId: string): SubtitleCue[] {
-  if (!Array.isArray(cues) || cues.length === 0) return [];
-  return cues.filter((cue) => cue.id !== cueId);
-}
-
-/**
- * Replaces every occurrence of `findQuery` with `replaceWith` across all subtitle cues
- * (useful for fixing a recurring mistranslated word or character name in one tap).
- */
-export function replaceSubtitleTextAcrossCues(
-  cues: SubtitleCue[],
-  findQuery: string,
-  replaceWith: string,
-  activeSubtitleLang: TargetLanguageCode = 'my'
-): { cues: SubtitleCue[]; matchCount: number } {
-  if (!Array.isArray(cues) || cues.length === 0) return { cues: [], matchCount: 0 };
-  const needle = String(findQuery || '');
-  if (!needle) return { cues, matchCount: 0 };
-
-  let matchCount = 0;
-  const next = cues.map((cue) => {
-    const current = String(cue.text || '');
-    if (!current.includes(needle)) return cue;
-    const parts = current.split(needle);
-    matchCount += parts.length - 1;
-    const updated = parts.join(replaceWith);
-    return {
-      ...cue,
-      text: updated,
-      burmeseText: activeSubtitleLang === 'my' ? updated : cue.burmeseText
-    };
-  });
-  return { cues: next, matchCount };
-}
-
-/**
- * Exports subtitle cues as a readable timestamped `.TXT` script file (`[MM:SS - MM:SS] text`).
- */
-export function exportCuesToPlainText(cues: SubtitleCue[]): string {
-  if (!Array.isArray(cues) || cues.length === 0) return '';
-  const fmt = (ms: number) => {
-    const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  };
-  return cues
-    .map((cue) => {
-      const clean = String(cue.text || '').replace(/\r?\n/g, ' ').trim();
-      if (!clean) return '';
-      return `[${fmt(cue.start_ms)} - ${fmt(cue.end_ms)}] ${clean}`;
-    })
-    .filter(Boolean)
-    .join('\n');
 }
 
 export interface TimedCueBlock {
@@ -3042,6 +2637,71 @@ export function exportCuesToSrt(cues: SubtitleCue[]): string {
       return `${index + 1}\n${start} --> ${end}\n${cue.text.trim()}`;
     })
     .join('\n\n');
+}
+
+/**
+ * Exports an array of SubtitleCues into clean plain-text lines (.txt).
+ */
+export function exportCuesToPlainText(cues: SubtitleCue[]): string {
+  return cues
+    .map((cue) => String(cue.text || '').trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Immutably updates the text of a single SubtitleCue by ID, keeping burmeseText in sync when editing Burmese.
+ */
+export function updateSubtitleCueText(
+  cues: SubtitleCue[],
+  cueId: string,
+  nextText: string,
+  activeSubtitleLang: TargetLanguageCode = 'my'
+): SubtitleCue[] {
+  return cues.map((cue) => {
+    if (cue.id !== cueId) return cue;
+    return {
+      ...cue,
+      text: nextText,
+      ...(activeSubtitleLang === 'my' ? { burmeseText: nextText } : {})
+    };
+  });
+}
+
+/**
+ * Immutably deletes a SubtitleCue by ID.
+ */
+export function deleteSubtitleCueById(cues: SubtitleCue[], cueId: string): SubtitleCue[] {
+  return cues.filter((cue) => cue.id !== cueId);
+}
+
+/**
+ * Replaces all literal occurrences of `findText` with `replaceText` across all cues.
+ */
+export function replaceSubtitleTextAcrossCues(
+  cues: SubtitleCue[],
+  findText: string,
+  replaceText: string,
+  activeSubtitleLang: TargetLanguageCode = 'my'
+): { cues: SubtitleCue[]; matchCount: number } {
+  const needle = String(findText || '');
+  if (!needle) return { cues, matchCount: 0 };
+
+  let matchCount = 0;
+  const nextCues = cues.map((cue) => {
+    const rawText = String(cue.text || '');
+    if (!rawText.includes(needle)) return cue;
+    const parts = rawText.split(needle);
+    matchCount += parts.length - 1;
+    const updatedText = parts.join(replaceText);
+    return {
+      ...cue,
+      text: updatedText,
+      ...(activeSubtitleLang === 'my' ? { burmeseText: updatedText } : {})
+    };
+  });
+
+  return { cues: nextCues, matchCount };
 }
 
 /**
@@ -4107,7 +3767,7 @@ export interface BurmeseFontStyleMeta {
   assBold: -1 | 0;
   fontWeight: number;
   letterSpacing?: string;
-  freeAllowed: boolean;
+  freeAllowed?: boolean;
 }
 
 export const FREE_BURMESE_FONT_ID: BurmeseFontStyle = 'Yati_Round';
@@ -4117,14 +3777,13 @@ export const FREE_BURMESE_FONT_ID: BurmeseFontStyle = 'Yati_Round';
  * Every style maps to a genuine OpenType/HarfBuzz Unicode Myanmar font bundled in `/public/fonts/*.ttf`
  * so stacked consonants (`ပါဌ်ဆင့်`), medials (`ြ ျ ွ ှ`), and vowels render 100% accurately (`စာမှန်`)
  * on BOTH live web preview and exported FFmpeg MP4 videos.
- * Free Mode unlocks ONLY 1 font (`Yati_Round`); all other Myanmar fonts are Credit Mode Only.
  */
 export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
   {
     id: 'Yati_Round',
-    label: 'Yati Round · စာလုံးဝိုင်း ခေတ်မီအလှ (Free · Unicode စာမှန်)',
+    label: 'Yati Round · စာလုံးဝိုင်း ခေတ်မီအလှ (Unicode စာမှန်)',
     shortName: 'Yati Round (စာလုံးဝိုင်း)',
-    badge: 'FREE · ROUND',
+    badge: 'ROUND · MODERN',
     sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
     cssFontFamily: '"Padauk", "Noto Sans Myanmar", "Plus Jakarta Sans", sans-serif',
     assFontName: 'Padauk',
@@ -4136,188 +3795,8 @@ export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
     freeAllowed: true
   },
   {
-    id: 'Myanmar_Tagu',
-    label: 'Myanmar Tagu · တန်ခူး စုတ်တံအလှ (Credit · Calligraphy)',
-    shortName: 'Tagu (တန်ခူးအလှ)',
-    badge: 'CALLIGRAPHY',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Tagu", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Tagu',
-    pangoFontDesc: 'Myanmar Tagu Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Sabae',
-    label: 'Myanmar Sabae · စံပယ် စာလုံးဝိုင်းချစ်စရာ (Credit · TikTok Style)',
-    shortName: 'Sabae (စံပယ်ဝိုင်း)',
-    badge: 'CUTE · VIRAL',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Sabae", "Padauk", sans-serif',
-    assFontName: 'Myanmar Sabae',
-    pangoFontDesc: 'Myanmar Sabae Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Khyay',
-    label: 'Myanmar Khyay · ခရေ ရုပ်ရှင်ပိုစတာအလှ (Credit · Cinema Display)',
-    shortName: 'Khyay (ခရေ ရုပ်ရှင်)',
-    badge: 'CINEMA · ART',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Khyay", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Khyay',
-    pangoFontDesc: 'Myanmar Khyay Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Waso',
-    label: 'Myanmar Waso · ဝါဆို ဂန္ထဝင်စာလုံးအလှ (Credit · Classic Art)',
-    shortName: 'Waso (ဝါဆိုအလှ)',
-    badge: 'CLASSIC · ART',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Waso", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Waso',
-    pangoFontDesc: 'Myanmar Waso Regular',
-    pangoAssScale: 0.66,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Cherry_Unicode',
-    label: 'Cherry Unicode · ချယ်ရီ လက်ရေးအလှ (Credit · Cute Hand)',
-    shortName: 'Cherry (ချယ်ရီအလှ)',
-    badge: 'SOFT · HAND',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Cherry Unicode", "Padauk", sans-serif',
-    assFontName: 'Cherry Unicode',
-    pangoFontDesc: 'Cherry Unicode Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Yinmar',
-    label: 'Myanmar Yinmar · ယင်းမာ စာလုံးစောင်းအလှ (Credit · Artistic Brush)',
-    shortName: 'Yinmar (ယင်းမာ)',
-    badge: 'BRUSH · CHIC',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Yinmar", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Yinmar',
-    pangoFontDesc: 'Myanmar Yinmar Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Angoun',
-    label: 'Myanmar Angoun · အံ့ကုန် စာလုံးထူအလှ (Credit · Expressive Bold)',
-    shortName: 'Angoun (အံ့ကုန်)',
-    badge: 'BOLD · DRAMATIC',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Angoun", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Angoun',
-    pangoFontDesc: 'Myanmar Angoun Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 700,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Gantgaw',
-    label: 'Myanmar Gantgaw · ဂန့်ဂေါ် ခန့်ညားစာလုံးအလှ (Credit · Editorial)',
-    shortName: 'Gantgaw (ဂန့်ဂေါ်)',
-    badge: 'EDITORIAL',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Gantgaw", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Gantgaw',
-    pangoFontDesc: 'Myanmar Gantgaw Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Sagar',
-    label: 'Myanmar Sagar · စကားဝါ နူးညံ့စာလုံးအလှ (Credit · Graceful)',
-    shortName: 'Sagar (စကားဝါ)',
-    badge: 'GRACEFUL',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Sagar", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Sagar',
-    pangoFontDesc: 'Myanmar Sagar Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Myanmar_Square',
-    label: 'Myanmar Square · စတုရန်း ခေတ်မီဒီဇိုင်းအလှ (Credit · Modern Box)',
-    shortName: 'Square (စတုရန်း)',
-    badge: 'MODERN · BOX',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Myanmar Square", "Pyidaungsu", sans-serif',
-    assFontName: 'Myanmar Square',
-    pangoFontDesc: 'Myanmar Square Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Noto_Serif_Black',
-    label: 'Royal Black Serif · စာလုံးထူကြီး ရုပ်ရှင်စတိုင် (Credit · Ultra Bold)',
-    shortName: 'Royal Black (ရုပ်ရှင်ထူ)',
-    badge: 'ULTRA · SERIF',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Noto Serif Myanmar Blk", "Noto Serif Myanmar", serif',
-    assFontName: 'Noto Serif Myanmar Blk',
-    pangoFontDesc: 'Noto Serif Myanmar Black',
-    pangoAssScale: 0.42,
-    assBold: -1,
-    fontWeight: 900,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
-    id: 'Z06-Walone',
-    label: 'Walone Round · ဝလုံး စာလုံးဝိုင်းအလှ (Credit · Masterpiece Uni)',
-    shortName: 'Walone (ဝလုံးဝိုင်း)',
-    badge: 'WALONE · ROUND',
-    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
-    cssFontFamily: '"Masterpiece Uni Round", "Padauk", sans-serif',
-    assFontName: 'Masterpiece Uni Round',
-    pangoFontDesc: 'Masterpiece Uni Round Regular',
-    pangoAssScale: 0.68,
-    assBold: 0,
-    fontWeight: 600,
-    letterSpacing: '0.01em',
-    freeAllowed: false
-  },
-  {
     id: 'Pyidaungsu',
-    label: 'Pyidaungsu Bold · ပြည်ထောင်စု စာလုံးအလှ (Credit · Official)',
+    label: 'Pyidaungsu Bold · ပြည်ထောင်စု စာလုံးအလှ (Official Unicode)',
     shortName: 'Pyidaungsu (ပြည်ထောင်စု)',
     badge: 'OFFICIAL · CLEAR',
     sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
@@ -4332,7 +3811,7 @@ export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
   },
   {
     id: 'Padauk_Bold',
-    label: 'Padauk Studio · ပိတောက် စာလုံးထူအလှ (Credit · Recap Popular)',
+    label: 'Padauk Studio · ပိတောက် စာလုံးထူအလှ (Recap Popular)',
     shortName: 'Padauk Bold (ပိတောက်)',
     badge: 'POPULAR · BOLD',
     sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
@@ -4347,7 +3826,7 @@ export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
   },
   {
     id: 'Noto_Serif_Bold',
-    label: 'Myanmar Cinema Serif · ရုပ်ရှင်စာတန်းထိုး အလှ (Credit · Editorial)',
+    label: 'Myanmar Cinema Serif · ရုပ်ရှင်စာတန်းထိုး အလှ (Editorial)',
     shortName: 'Cinema Serif (ရုပ်ရှင်စတိုင်)',
     badge: 'CINEMA · SERIF',
     sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
@@ -4362,7 +3841,7 @@ export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
   },
   {
     id: 'Noto_Sans_Bold',
-    label: 'Noto Sans Clean · ခေတ်မီ စာလုံးသန့်အလှ (Credit · Crisp HD)',
+    label: 'Noto Sans Clean · ခေတ်မီ စာလုံးသန့်အလှ ( Crisp HD )',
     shortName: 'Noto Sans (စာလုံးသန့်)',
     badge: 'CRISP · HD',
     sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
@@ -4377,7 +3856,7 @@ export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
   },
   {
     id: 'TharLon_Classic',
-    label: 'TharLon Classic · သာလွန် စာလုံးသွယ်အလှ (Credit · Slim)',
+    label: 'TharLon Classic · သာလွန် စာလုံးသွယ်အလှ (Unicode)',
     shortName: 'TharLon (သာလွန်)',
     badge: 'CLASSIC · SLIM',
     sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
@@ -4392,7 +3871,7 @@ export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
   },
   {
     id: 'A15_Innwa',
-    label: 'Innwa Unicode · အင်းဝ ရိုးရာစာလုံးအလှ (Credit · Traditional)',
+    label: 'Innwa Unicode · အင်းဝ ရိုးရာစာလုံးအလှ (Unicode စာမှန်)',
     shortName: 'Innwa (အင်းဝ)',
     badge: 'TRADITIONAL',
     sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
@@ -4404,20 +3883,30 @@ export const BURMESE_FONT_STYLES: BurmeseFontStyleMeta[] = [
     fontWeight: 700,
     letterSpacing: '0em',
     freeAllowed: false
+  },
+  {
+    id: 'Z06-Walone',
+    label: 'Walone Style · ဝလုံး စာလုံးဝိုင်းအလှ (Unicode စာမှန်)',
+    shortName: 'Walone (ဝလုံးဝိုင်း)',
+    badge: 'WALONE · ROUND',
+    sampleMy: 'သိန်းသုံးဆယ်ကို ဘယ်မှာသုံးလိုက်တာလဲ',
+    cssFontFamily: '"Padauk", "Noto Sans Myanmar", sans-serif',
+    assFontName: 'Padauk',
+    pangoFontDesc: 'Padauk Bold',
+    pangoAssScale: 0.70,
+    assBold: -1,
+    fontWeight: 700,
+    letterSpacing: '0.02em',
+    freeAllowed: false
   }
 ];
 
-/**
- * Subtitle Language tier gate:
- * Free Mode allows ONLY Burmese (`'my'`). English, Thai, Japanese, Korean, and Chinese
- * are exclusively available in Credit Mode.
- */
 export function isSubtitleLanguageAllowedInMode(
   lang: TargetLanguageCode | string | undefined | null,
   isFreeTier: boolean
 ): boolean {
   if (!isFreeTier) return true;
-  return !lang || lang === 'my';
+  return lang === 'my';
 }
 
 export function resolveAllowedSubtitleLanguage(
@@ -4425,33 +3914,25 @@ export function resolveAllowedSubtitleLanguage(
   isFreeTier: boolean
 ): TargetLanguageCode {
   if (isFreeTier) return 'my';
-  const valid = TARGET_LANGUAGES.find((l) => l.code === lang);
-  return valid ? valid.code : 'my';
+  const match = TARGET_LANGUAGES.find((t) => t.code === lang);
+  return match ? match.code : 'my';
 }
 
-/**
- * Myanmar Font Style tier gate:
- * Free Mode allows ONLY 1 font (`Yati_Round`). All other artistic Myanmar fonts
- * are exclusively available in Credit Mode.
- */
 export function isBurmeseFontAllowedInMode(
   fontStyle: BurmeseFontStyle | string | undefined | null,
   isFreeTier: boolean
 ): boolean {
   if (!isFreeTier) return true;
-  const meta = resolveBurmeseFontMeta(fontStyle || FREE_BURMESE_FONT_ID);
-  return Boolean(meta.freeAllowed);
+  return fontStyle === FREE_BURMESE_FONT_ID;
 }
 
 export function resolveAllowedBurmeseFontStyle(
   fontStyle: BurmeseFontStyle | string | undefined | null,
   isFreeTier: boolean
 ): BurmeseFontStyle {
-  const meta = resolveBurmeseFontMeta(fontStyle || FREE_BURMESE_FONT_ID);
-  if (isFreeTier && !meta.freeAllowed) {
-    return FREE_BURMESE_FONT_ID;
-  }
-  return meta.id;
+  if (isFreeTier) return FREE_BURMESE_FONT_ID;
+  const match = BURMESE_FONT_STYLES.find((f) => f.id === fontStyle);
+  return match ? match.id : FREE_BURMESE_FONT_ID;
 }
 
 export function resolveBurmeseFontMeta(fontStyle?: BurmeseFontStyle | string): BurmeseFontStyleMeta {
@@ -4550,73 +4031,20 @@ export function doesTextMatchSubtitleLanguage(
 
   switch (targetLang) {
     case 'my':
-      // Reject mixed half-Burmese / half-Chinese (or Korean/Japanese/Thai) leaked subtitles!
-      return hasMyanmar && !hasHan && !hasKorean && !hasThai && !hasKana;
+      return hasMyanmar;
     case 'th':
-      return hasThai && !hasMyanmar && !hasHan && !hasKorean && !hasKana;
+      return hasThai && !hasMyanmar;
     case 'ko':
-      return hasKorean && !hasMyanmar && !hasHan && !hasThai && !hasKana;
+      return hasKorean && !hasMyanmar;
     case 'zh':
-      return hasHan && !hasMyanmar && !hasKana && !hasKorean && !hasThai;
+      return hasHan && !hasMyanmar && !hasKana;
     case 'ja':
-      return (hasKana || hasHan) && !hasMyanmar && !hasKorean && !hasThai;
+      return (hasKana || hasHan) && !hasMyanmar;
     case 'en':
       return hasLatin && !hasMyanmar && !hasThai && !hasKorean && !hasHan && !hasKana;
     default:
       return !hasMyanmar;
   }
-}
-
-/**
- * Detects whether a single subtitle cue contains untranslated foreign script leakage
- * (for example, Chinese characters `到家了宝宝` mixed into a Burmese subtitle `အိုက်ယား...到家了宝宝`).
- */
-export function hasForeignScriptLeakage(
-  text: string,
-  targetLang: TargetLanguageCode
-): boolean {
-  const trimmed = String(text || '').trim();
-  if (!trimmed) return false;
-  const hasMyanmar = /[\u1000-\u109F]/.test(trimmed);
-  const hasThai = /[\u0E00-\u0E7F]/.test(trimmed);
-  const hasKorean = /[\uAC00-\uD7AF\u1100-\u11FF]/.test(trimmed);
-  const hasHan = /[\u4E00-\u9FFF]/.test(trimmed);
-  const hasKana = /[\u3040-\u30FF]/.test(trimmed);
-
-  switch (targetLang) {
-    case 'my':
-      return hasHan || hasKorean || hasThai || hasKana || (!hasMyanmar && /[A-Za-z]{4,}/.test(trimmed));
-    case 'th':
-      return hasMyanmar || hasHan || hasKorean || hasKana;
-    case 'ko':
-      return hasMyanmar || hasHan || hasThai || hasKana;
-    case 'zh':
-      return hasMyanmar || hasKorean || hasThai || hasKana;
-    case 'ja':
-      return hasMyanmar || hasKorean || hasThai;
-    case 'en':
-      return hasMyanmar || hasHan || hasKorean || hasThai || hasKana;
-    default:
-      return false;
-  }
-}
-
-/**
- * Returns 0-based indices of all cues that contain leaked untranslated source-language script
- * so a targeted 1-to-1 repair pass can translate ONLY those cues cleanly without shifting timing.
- */
-export function findForeignScriptLeakedCueIndices(
-  cues: SubtitleCue[],
-  targetLang: TargetLanguageCode
-): number[] {
-  if (!Array.isArray(cues) || cues.length === 0) return [];
-  const leaked: number[] = [];
-  for (let i = 0; i < cues.length; i++) {
-    if (hasForeignScriptLeakage(cues[i]?.text || '', targetLang)) {
-      leaked.push(i);
-    }
-  }
-  return leaked;
 }
 
 /**
@@ -7242,50 +6670,49 @@ export function isCompleteTimecodeInput(raw: string): boolean {
   return /^\s*\d{1,2}:[0-5]\d(?::[0-5]\d)?\s*$/.test(String(raw || ''));
 }
 
-/**
- * Replaces Burmese pause/comma marks (`၊`, and `,` / `，` / `、` adjacent to Myanmar text)
- * with cinematic three-dot ellipses (`...`) for Translate Captions-Only Burmese subtitles
- * (e.g. `မင်း၊ဘာဖြစ်တယ်` -> `မင်း...ဘာဖြစ်တယ်`, `ငါ၊က` -> `ငါ...က`, `၊ဒါ` -> `...ဒါ`)
- * while preserving numeric commas like `1,000` and `50,000`.
- */
-export function formatBurmeseCaptionsOnlyPunctuation(rawText: string): string {
-  const input = String(rawText || '');
-  if (!input.trim()) return input;
-  return input
-    // Replace Burmese little section mark `၊` (U+104A) and surrounding optional spaces with `...`
-    .replace(/[ \t]*\u104A+[ \t]*/g, '...')
-    // Replace commas adjacent to Myanmar Unicode characters (never touching numeric 1,000)
-    .replace(/([\u1000-\u109F])[ \t]*[,，、]+[ \t]*/g, '$1...')
-    .replace(/[ \t]*[,，、]+[ \t]*([\u1000-\u109F])/g, '...$1')
-    // Normalize Unicode ellipsis / 4+ dots cleanly to `...`
-    .replace(/\.{4,}|…\.+|\.+…/g, '...')
-    .trim();
-}
+export const PREVIEW_SANDBOX_DEFAULT_CREDITS = 500;
 
 /**
- * Applies `formatBurmeseCaptionsOnlyPunctuation` across a Captions-Only Burmese subtitle cue array.
+ * Determines whether the server should auto-seed preview sandbox credits when a user has 0 credits.
+ * - Strictly DISABLED on live production servers (e.g. NODE_ENV=production on VPS / ttak.site).
+ * - Enabled in AI Studio Dev Preview (`ais-dev-*` or non-production dev server) for any non-banned user
+ *   so Credit Mode can be tested immediately even after ephemeral `/tmp` container resets.
+ * - On AI Studio Shared Preview (`ais-pre-*`), only auto-grants for the Owner Admin account.
  */
-export function applyBurmeseCaptionsOnlyPunctuation(
-  cues: SubtitleCue[],
-  targetLanguage: TargetLanguageCode = 'my'
-): SubtitleCue[] {
-  if (!Array.isArray(cues) || cues.length === 0 || targetLanguage !== 'my') {
-    return cues;
+export function shouldGrantPreviewSandboxCredits(opts: {
+  nodeEnv?: string;
+  appUrl?: string;
+  kService?: string;
+  userEmail?: string;
+  ownerAdminEmail?: string;
+  currentCredits: number;
+  isBanned?: boolean;
+}): boolean {
+  if (opts.isBanned) return false;
+  if (Number.isFinite(opts.currentCredits) && opts.currentCredits > 0) return false;
+
+  const nodeEnv = String(opts.nodeEnv || '').trim().toLowerCase();
+  const appUrl = String(opts.appUrl || '').trim().toLowerCase();
+  const kService = String(opts.kService || '').trim().toLowerCase();
+  const userEmail = String(opts.userEmail || '').trim().toLowerCase();
+  const ownerEmail = String(opts.ownerAdminEmail || '').trim().toLowerCase();
+
+  // Never auto-grant on custom live production domains
+  if (appUrl.includes('ttak.site')) return false;
+
+  // 1) AI Studio Development Preview (`ais-dev-*` or local non-production dev server)
+  const isAiStudioDev =
+    appUrl.includes('ais-dev-') ||
+    kService.startsWith('ais-dev-') ||
+    (nodeEnv !== 'production' && !appUrl.includes('ais-pre-'));
+  if (isAiStudioDev) return true;
+
+  // 2) AI Studio Shared Preview (`ais-pre-*`): restrict auto-grant strictly to Owner Admin
+  const isAiStudioPre = appUrl.includes('ais-pre-') || kService.startsWith('ais-pre-');
+  if (isAiStudioPre && Boolean(ownerEmail) && userEmail === ownerEmail) {
+    return true;
   }
-  return cues.map((cue) => {
-    const nextText = formatBurmeseCaptionsOnlyPunctuation(cue.text);
-    const nextBurmese =
-      typeof cue.burmeseText === 'string'
-        ? formatBurmeseCaptionsOnlyPunctuation(cue.burmeseText)
-        : cue.burmeseText;
-    if (nextText === cue.text && nextBurmese === cue.burmeseText) {
-      return cue;
-    }
-    return {
-      ...cue,
-      text: nextText,
-      ...(typeof nextBurmese === 'string' ? { burmeseText: nextBurmese } : {})
-    };
-  });
+
+  return false;
 }
 

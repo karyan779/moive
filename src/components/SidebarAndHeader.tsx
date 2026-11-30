@@ -19,7 +19,8 @@ import {
   Crown,
   Volume2,
   VolumeX,
-  User
+  User,
+  Layers
 } from 'lucide-react';
 import {
   UI_TRANSLATIONS,
@@ -39,6 +40,7 @@ export type AppRoute =
   | '/app/free-recap'
   | '/app'
   | '/app/long-form'
+  | '/app/original-recap'
   | '/stt'
   | '/history'
   | '/wallet'
@@ -144,6 +146,12 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
       label: t.movieRecap,
       badge: '20M+',
       icon: Film
+    },
+    {
+      route: '/app/original-recap',
+      label: 'Pro Director Flow',
+      badge: 'PRO',
+      icon: Layers
     },
     {
       route: '/stt',

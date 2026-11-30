@@ -19,6 +19,7 @@ import {
   type RightInspectorTab
 } from './components/FreeRecapStudio';
 import { LongFormStudio } from './components/LongFormStudio';
+import { OriginalRecapAutoFlowView } from './components/OriginalRecapAutoFlowView';
 import {
   SttStudioView,
   HistoryView,
@@ -116,6 +117,7 @@ export default function App() {
     if (
       p === '/app' ||
       p === '/app/long-form' ||
+      p === '/app/original-recap' ||
       p === '/stt' ||
       p === '/history' ||
       p === '/wallet' ||
@@ -565,6 +567,10 @@ export default function App() {
         )}
 
         {currentRoute === '/app/long-form' && <LongFormStudio uiLang={uiLang} />}
+
+        {currentRoute === '/app/original-recap' && (
+          <OriginalRecapAutoFlowView uiLang={uiLang} />
+        )}
 
         {currentRoute === '/stt' && (
           <SttStudioView

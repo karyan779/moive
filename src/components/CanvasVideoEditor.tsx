@@ -168,6 +168,15 @@ export function drawProceduralMovieFrame(
 /**
  * Draws the Burmese/Multilingual subtitle box directly onto a 2D canvas (for on-device video export)
  */
+function subtitleHexToRgba(hex: string | undefined, alpha = 0.86): string {
+  const m = String(hex || '').trim().match(/^#?([0-9a-fA-F]{6})$/);
+  if (!m) return `rgba(0, 0, 0, ${alpha})`;
+  const r = parseInt(m[1].slice(0, 2), 16);
+  const g = parseInt(m[1].slice(2, 4), 16);
+  const b = parseInt(m[1].slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 export function drawSubtitleOnCanvas(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -212,7 +221,7 @@ export function drawSubtitleOnCanvas(
     const boxX = centerX - boxW / 2;
     const boxY = centerY - boxH / 2;
 
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.86)';
+    ctx.fillStyle = subtitleHexToRgba(config.boxColor, 0.86);
     ctx.beginPath();
     ctx.roundRect(boxX, boxY, boxW, boxH, Math.min(8, Math.round(0.28 * pxSize)));
     ctx.fill();
@@ -2087,18 +2096,20 @@ export const CanvasVideoEditor: React.FC<CanvasVideoEditorProps> = ({
                   color:
                     activeEdit.captionTextColor ||
                     (subtitleConfig.style === 'box_black' ? '#FDE047' : '#FFFFFF'),
-                  ...(subtitleConfig.style !== 'box_black'
+                  ...(subtitleConfig.style === 'box_black'
                     ? {
+                        backgroundColor: subtitleHexToRgba(subtitleConfig.boxColor, 0.86)
+                      }
+                    : {
                         textShadow:
                           activeEdit.captionOutlineWidth <= 0
                             ? '0 2px 6px rgba(0,0,0,0.6)'
                             : `0 2px 4px #000, -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000, ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000, -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000, ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000`
-                      }
-                    : {})
+                      })
                 }}
                 className={`font-bold select-none whitespace-nowrap ${
                   subtitleConfig.style === 'box_black'
-                    ? 'rounded-lg bg-black/85 px-3 py-1 shadow-md'
+                    ? 'rounded-lg px-3 py-1 shadow-md'
                     : 'px-2 py-0.5'
                 }`}
               >
