@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { Modality, type GoogleGenAI } from '@google/genai';
@@ -35,6 +35,8 @@ import {
   isLowImportanceOrFillerBeat,
   createSceneMatchFallback,
   computeVoiceoverTempoMatch,
+  computeTargetDurationPaceFactor,
+  enforceTargetSentenceBudget,
   computeVisualClipSyncPlan,
   buildAtempoFilterChain,
   estimateSpeechDurationSec,
@@ -67,6 +69,125 @@ const __dirname = path.dirname(__filename);
 export const ORIGINAL_RECAP_WORK_DIR = '/tmp/sw_recap_jobs';
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
 const FONTS_DIR = path.join(PROJECT_ROOT, 'public', 'fonts');
+
+const originalRecapPangoMeasureCache = new Map<string, { w: number; h: number }>();
+
+/**
+ * Batch-measures exact pixel bounding boxes for Burmese/multilingual cues using PangoCairo
+ * so Pro Director Flow ASS rounded pill boxes hug every subtitle cleanly without wide square wings.
+ */
+export function measureOriginalRecapCueBoxesWithPango(
+  texts: string[],
+  pangoPx: number,
+  maxTextWidthPx: number,
+  pangoFontDesc = 'Padauk Bold'
+): Array<{ w: number; h: number }> {
+  if (!texts.length) return [];
+  const safeMaxW = Math.max(120, Math.round(maxTextWidthPx));
+  const safePx = Math.max(12, Math.round(pangoPx));
+  const results: Array<{ w: number; h: number } | null> = new Array(texts.length).fill(null);
+  const uncachedIndices: number[] = [];
+  const uncachedTexts: string[] = [];
+
+  for (let i = 0; i < texts.length; i++) {
+    const key = `${pangoFontDesc}|${safePx}|${safeMaxW}|${texts[i]}`;
+    const cached = originalRecapPangoMeasureCache.get(key);
+    if (cached) {
+      results[i] = cached;
+    } else {
+      uncachedIndices.push(i);
+      uncachedTexts.push(texts[i]);
+    }
+  }
+
+  if (uncachedTexts.length === 0) {
+    return results as Array<{ w: number; h: number }>;
+  }
+
+  try {
+    const pyCode = `
+import ctypes, json, os, sys
+data = json.loads(sys.stdin.read())
+texts = data["texts"]
+font_px = max(12, int(data["fontPx"]))
+max_w = max(120, int(data["maxW"]))
+font_desc = data.get("fontDesc") or "Padauk Bold"
+fonts_dir = data.get("fontsDir") or ""
+if fonts_dir and os.path.isdir(fonts_dir):
+  fc = ctypes.CDLL("libfontconfig.so.1")
+  fc.FcConfigGetCurrent.restype = ctypes.c_void_p
+  fc.FcConfigAppFontAddDir.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+  fc.FcConfigAppFontAddDir(fc.FcConfigGetCurrent(), fonts_dir.encode("utf-8"))
+cairo = ctypes.CDLL("libcairo.so.2")
+pango = ctypes.CDLL("libpango-1.0.so.0")
+pangocairo = ctypes.CDLL("libpangocairo-1.0.so.0")
+cairo.cairo_image_surface_create.restype = ctypes.c_void_p
+cairo.cairo_create.restype = ctypes.c_void_p
+cairo.cairo_create.argtypes = [ctypes.c_void_p]
+pangocairo.pango_cairo_create_layout.restype = ctypes.c_void_p
+pangocairo.pango_cairo_create_layout.argtypes = [ctypes.c_void_p]
+pango.pango_font_description_from_string.restype = ctypes.c_void_p
+pango.pango_font_description_from_string.argtypes = [ctypes.c_char_p]
+pango.pango_layout_set_font_description.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+pango.pango_layout_set_text.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+pango.pango_layout_set_width.argtypes = [ctypes.c_void_p, ctypes.c_int]
+pango.pango_layout_set_alignment.argtypes = [ctypes.c_void_p, ctypes.c_int]
+pango.pango_layout_get_pixel_size.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+surf = cairo.cairo_image_surface_create(0, 10, 10)
+cr = cairo.cairo_create(surf)
+layout = pangocairo.pango_cairo_create_layout(cr)
+desc = pango.pango_font_description_from_string(f"{font_desc} {font_px}px".encode("utf-8"))
+pango.pango_layout_set_font_description(layout, desc)
+pango.pango_layout_set_width(layout, max_w * 1024)
+pango.pango_layout_set_alignment(layout, 1)
+out = []
+w = ctypes.c_int()
+h = ctypes.c_int()
+for t in texts:
+  b = t.encode("utf-8")
+  pango.pango_layout_set_text(layout, b, len(b))
+  pango.pango_layout_get_pixel_size(layout, ctypes.byref(w), ctypes.byref(h))
+  out.append({"w": max(24, int(w.value)), "h": max(font_px + 6, int(h.value))})
+sys.stdout.write(json.dumps(out))
+`;
+    const raw = execFileSync('python3', ['-c', pyCode], {
+      input: JSON.stringify({
+        texts: uncachedTexts,
+        fontPx: safePx,
+        maxW: safeMaxW,
+        fontDesc: pangoFontDesc,
+        fontsDir: FONTS_DIR
+      }),
+      timeout: 3000,
+      maxBuffer: 2 * 1024 * 1024
+    }).toString();
+    const parsed = JSON.parse(raw) as Array<{ w: number; h: number }>;
+    if (Array.isArray(parsed) && parsed.length === uncachedTexts.length) {
+      for (let j = 0; j < uncachedIndices.length; j++) {
+        const origIdx = uncachedIndices[j];
+        const box = parsed[j];
+        results[origIdx] = box;
+        if (originalRecapPangoMeasureCache.size > 4000) {
+          originalRecapPangoMeasureCache.clear();
+        }
+        originalRecapPangoMeasureCache.set(
+          `${pangoFontDesc}|${safePx}|${safeMaxW}|${texts[origIdx]}`,
+          box
+        );
+      }
+      return results as Array<{ w: number; h: number }>;
+    }
+  } catch {
+    // Fallback below when python3/PangoCairo is unavailable
+  }
+
+  return texts.map((t, idx) => {
+    if (results[idx]) return results[idx]!;
+    const estW = Math.min(safeMaxW, Math.max(56, Math.round(t.length * safePx * 0.52)));
+    const lines = Math.max(1, Math.ceil((t.length * safePx * 0.52) / safeMaxW));
+    return { w: estW, h: Math.round(lines * safePx * 1.42) };
+  });
+}
 
 const GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 const GEMINI_TTS_FALLBACK_MODEL = 'gemini-3.8-flash-tts';
@@ -1352,6 +1473,7 @@ export async function generateOriginalRecap(
       targetLength: input.targetLength,
       minSentences: bounds.minSentences,
       maxSentences: bounds.maxSentences,
+      targetDurationSec: bounds.targetDurationSec,
       targetLanguage: input.targetLanguage,
       sourceDurationSec: probe.durationSec,
       masterSummary: blueprint.masterSummary,
@@ -1371,14 +1493,67 @@ export async function generateOriginalRecap(
       warnings
     });
 
-    const validatedScript = validateGeneratedSentences(
+    let validatedScript = validateGeneratedSentences(
       rawScript,
       probe.durationSec,
       input.targetLanguage
     );
     warnings.push(...validatedScript.warnings);
-    const sentences: GeneratedSentenceItem[] = validatedScript.sentences;
-    updateStage(5, 'completed', `Generated ${sentences.length} chronological sentences.`);
+
+    // If AI over-generated beyond Target Length budget, run one focused AI Condense Revision
+    const initialEstSec = validatedScript.sentences.reduce(
+      (sum, s) => sum + estimateSpeechDurationSec(s.text, input.targetLanguage),
+      0
+    );
+    if (
+      validatedScript.sentences.length > bounds.maxSentences ||
+      initialEstSec > bounds.targetDurationSec * 1.15
+    ) {
+      try {
+        const condensePrompt = `${stage4Prompt}
+
+CRITICAL TARGET LENGTH CONDENSE REVISION:
+Your previous draft had ${validatedScript.sentences.length} sentences (~${Math.round(initialEstSec)}s), which is TOO LONG for the strict Target Length of ${Math.round(bounds.targetDurationSec)}s.
+Rewrite a tighter, punchier chronological recap covering the full beginning-to-end story in strictly ${bounds.minSentences} to ${bounds.maxSentences} concise sentences (~${Math.round(bounds.targetDurationSec)}s total spoken duration).`;
+        const condensedRaw = await generateJsonText(condensePrompt, aiTimeoutMs);
+        const condensedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(condensedRaw);
+        if (Array.isArray(condensedParsed?.sentences) && condensedParsed.sentences.length > 0) {
+          const condensedVal = validateGeneratedSentences(
+            condensedParsed,
+            probe.durationSec,
+            input.targetLanguage
+          );
+          const condensedEst = condensedVal.sentences.reduce(
+            (sum, s) => sum + estimateSpeechDurationSec(s.text, input.targetLanguage),
+            0
+          );
+          if (condensedVal.sentences.length >= 2 && condensedEst < initialEstSec) {
+            validatedScript = condensedVal;
+            warnings.push(...condensedVal.warnings);
+          }
+        }
+      } catch {
+        // Fall through to deterministic budget guard below
+      }
+    }
+
+    // Hard deterministic Target Length guard (always preserves opening & ending across full story arc)
+    const budgeted = enforceTargetSentenceBudget(
+      validatedScript.sentences,
+      bounds,
+      input.targetLanguage
+    );
+    if (budgeted.trimmed) {
+      warnings.push(
+        `Target Length (${Math.round(bounds.targetDurationSec)}s) guard condensed script from ${validatedScript.sentences.length} sentences (~${Math.round(budgeted.estimatedSecBefore)}s) to ${budgeted.sentences.length} sentences (~${Math.round(budgeted.estimatedSecAfter)}s).`
+      );
+    }
+    const sentences: GeneratedSentenceItem[] = budgeted.sentences;
+    updateStage(
+      5,
+      'completed',
+      `Generated ${sentences.length} chronological sentences (Target: ${Math.round(bounds.targetDurationSec)}s).`
+    );
 
     // ------------------------------------------------------------------------
     // STEP 6: Rewrite and polish every sentence individually
@@ -1411,10 +1586,12 @@ export async function generateOriginalRecap(
           warnings
         });
         const cleanEdited = sanitizeSpokenSentenceText(edited.text, input.targetLanguage);
+        const isBloated =
+          Boolean(cleanEdited) && cleanEdited.length > Math.round(s.text.length * 1.25) + 12;
         polishedSentences.push({
           ...s,
           originalText: s.text,
-          text: cleanEdited || s.text
+          text: !cleanEdited || isBloated ? s.text : cleanEdited
         });
       } catch (editErr) {
         warnings.push(
@@ -1665,6 +1842,17 @@ export async function generateOriginalRecap(
     const renderPairs: Array<{ match: SceneMatchItem; voiceItem: VoiceoverTimelineItem }> = [];
     let runningTimelineSec = 0;
 
+    const rawTotalVoiceSec = rawVoiceClips.reduce((sum, c) => sum + c.rawDurationSec, 0);
+    const targetPaceFactor = computeTargetDurationPaceFactor(
+      rawTotalVoiceSec,
+      bounds.targetDurationSec
+    );
+    if (targetPaceFactor > 1.02) {
+      warnings.push(
+        `Applied smooth ${targetPaceFactor.toFixed(2)}x voiceover pace to align ${rawTotalVoiceSec.toFixed(1)}s narration with Target Length (${Math.round(bounds.targetDurationSec)}s).`
+      );
+    }
+
     for (const clip of rawVoiceClips) {
       const visualDur = Number(
         Math.max(0.2, clip.match.absEndSec - clip.match.absStartSec).toFixed(3)
@@ -1674,15 +1862,24 @@ export async function generateOriginalRecap(
         warnings.push(`Sentence #${clip.sentence.index}: ${tempoPlan.warning}`);
       }
 
+      const combinedTempo = Number(
+        Math.max(0.95, Math.min(1.25, tempoPlan.tempoRatio * targetPaceFactor)).toFixed(4)
+      );
+      const needsCombinedTempo = Math.abs(combinedTempo - 1.0) >= 0.025;
+
       let finalWavPath = clip.rawWavPath;
       let actualVoiceDur = clip.rawDurationSec;
 
-      if (tempoPlan.needsTempoAdjust) {
+      if (needsCombinedTempo) {
         const adjPath = path.join(
           ORIGINAL_RECAP_WORK_DIR,
           `${jobId}_vo_tempo_${clip.sentence.index}.wav`
         );
-        const adjusted = await applyTempoToAudio(clip.rawWavPath, adjPath, tempoPlan.atempoFilter);
+        const adjusted = await applyTempoToAudio(
+          clip.rawWavPath,
+          adjPath,
+          buildAtempoFilterChain(combinedTempo)
+        );
         finalWavPath = adjusted.wavPath;
         actualVoiceDur = adjusted.durationSec;
         if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
@@ -1703,7 +1900,7 @@ export async function generateOriginalRecap(
         visualStartSec: clip.match.absStartSec,
         visualEndSec: clip.match.absEndSec,
         visualDurationSec: visualDur,
-        tempoRatio: tempoPlan.tempoRatio,
+        tempoRatio: needsCombinedTempo ? combinedTempo : 1.0,
         rawVoiceDurationSec: Number(clip.rawDurationSec.toFixed(3))
       };
 
@@ -1842,7 +2039,8 @@ export async function generateOriginalRecap(
             textColor: input.editSettings?.subtitleTextColor,
             watermarkText: input.editSettings?.watermarkText,
             timedTexts: input.editSettings?.timedTexts,
-            totalDurationSec: assembled.durationSec
+            totalDurationSec: assembled.durationSec,
+            measureBoxes: measureOriginalRecapCueBoxesWithPango
           }
         );
         assFilePath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_subtitles.ass`);

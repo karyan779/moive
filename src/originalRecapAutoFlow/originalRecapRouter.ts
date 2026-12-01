@@ -2,16 +2,24 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { pipeline } from 'stream/promises';
-import { sanitizeMp4DownloadName } from '../utils/recapEngine.ts';
+import {
+  sanitizeMp4DownloadName,
+  type AspectRatioMode,
+  type FramingFitMode
+} from '../utils/recapEngine.ts';
 import {
   ORIGINAL_RECAP_FLOW_STAGES,
   buildAudioMixFilterGraph,
   buildSubtitleTimeline,
+  buildOriginalRecapResizeExportPlan,
   resolveOriginalRecapVoiceSpec,
   type FlowStageStatus,
   type OriginalRecapInput,
   type OriginalRecapResult,
+  type ResizeExportAspectRatio,
   type VoiceoverTimelineItem
 } from './promptsAndRules.ts';
 import {
@@ -39,6 +47,16 @@ import {
   type WorkerProgressSnapshot,
   type WorkerConfig
 } from './workerManager.ts';
+
+const execFileAsync = promisify(execFile);
+const VALID_EXPORT_ASPECT_RATIOS = new Set<ResizeExportAspectRatio>([
+  'original',
+  '9:16',
+  '16:9',
+  '1:1',
+  '4:5',
+  '3:4'
+]);
 
 interface OriginalRecapJobRecord {
   jobId: string;
@@ -259,6 +277,13 @@ export interface OriginalRecapCreditAuthResult {
 export interface OriginalRecapRouterOptions {
   synthesizeEdgeNeuralMp3?: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
   downloadR2VideoToLocal?: (r2ObjectKey: string, destPath: string) => Promise<boolean>;
+  resizeExportVideo?: (params: {
+    sourceFilePath: string;
+    destFilePath: string;
+    aspectRatio: ResizeExportAspectRatio;
+    fitMode: FramingFitMode;
+    outputHD: boolean;
+  }) => Promise<{ outW: number; outH: number }>;
   authorizeCreditRun?: (
     req: express.Request,
     params: { durationSec: number; voiceId: string }
@@ -1010,6 +1035,178 @@ export function createOriginalRecapRouter(
 
     res.setHeader('Content-Length', String(fileSize));
     fs.createReadStream(filePath).pipe(res);
+  });
+
+  // Post-recap custom Aspect Ratio / Size re-export (fast FFmpeg re-frame, no AI/TTS re-run)
+  router.post('/export-size', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        filename?: string;
+        aspectRatio?: string;
+        fitMode?: string;
+        outputHD?: boolean;
+      };
+
+      const rawRatio = String(body.aspectRatio || 'original').trim() as ResizeExportAspectRatio;
+      if (!VALID_EXPORT_ASPECT_RATIOS.has(rawRatio)) {
+        return res.status(400).json({ ok: false, error: 'Unsupported aspect ratio.' });
+      }
+      const fitMode: FramingFitMode = body.fitMode === 'crop' ? 'crop' : 'pad';
+      const outputHD = Boolean(body.outputHD);
+
+      const rawFilename = String(body.filename || '').trim();
+      const baseName = path.basename(rawFilename);
+      // Strict filename allowlist prevents path traversal & restricts to Pro Director outputs
+      if (
+        !rawFilename ||
+        baseName !== rawFilename ||
+        !/^orig_[a-zA-Z0-9_-]+\.mp4$/.test(baseName)
+      ) {
+        return res.status(400).json({ ok: false, error: 'Invalid video filename.' });
+      }
+
+      // Always re-export from the original finished recap MP4 (strip any previous _size_... suffix)
+      const masterBaseName = baseName.replace(/_size_[a-zA-Z0-9_]+\.mp4$/, '.mp4');
+      const sourceFilePath = fs.existsSync(path.join(ORIGINAL_RECAP_WORK_DIR, masterBaseName))
+        ? path.join(ORIGINAL_RECAP_WORK_DIR, masterBaseName)
+        : path.join(ORIGINAL_RECAP_WORK_DIR, baseName);
+
+      if (!fs.existsSync(sourceFilePath)) {
+        return res.status(404).json({ ok: false, error: 'Rendered recap video not found.' });
+      }
+
+      // Fast path: requesting original size without HD upscale returns the master finished recap immediately
+      if (rawRatio === 'original' && !outputHD) {
+        const masterFile = path.basename(sourceFilePath);
+        return res.json({
+          ok: true,
+          outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(masterFile)}`,
+          aspectRatio: rawRatio,
+          fitMode,
+          outputHD,
+          cached: true
+        });
+      }
+
+      // Probe source dimensions safely via ffprobe (no shell interpolation)
+      let srcW = 1280;
+      let srcH = 720;
+      if (!options.resizeExportVideo) {
+        const { stdout } = await execFileAsync(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-select_streams',
+            'v:0',
+            '-show_entries',
+            'stream=width,height',
+            '-of',
+            'json',
+            sourceFilePath
+          ],
+          { timeout: 15_000, maxBuffer: 1024 * 1024 }
+        );
+        const parsed = JSON.parse(stdout) as { streams?: Array<{ width?: number; height?: number }> };
+        srcW = Number(parsed?.streams?.[0]?.width) || 1280;
+        srcH = Number(parsed?.streams?.[0]?.height) || 720;
+      }
+
+      const plan = buildOriginalRecapResizeExportPlan({
+        srcW,
+        srcH,
+        aspectRatio: rawRatio,
+        fitMode,
+        outputHD
+      });
+
+      const stem = path.basename(sourceFilePath, '.mp4');
+      const destFileName = `${stem}_size_${plan.tag}.mp4`;
+      const destFilePath = path.join(ORIGINAL_RECAP_WORK_DIR, destFileName);
+
+      // Reuse already-converted export if present on disk
+      if (fs.existsSync(destFilePath) && fs.statSync(destFilePath).size > 1024) {
+        return res.json({
+          ok: true,
+          outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(destFileName)}`,
+          outW: plan.outW,
+          outH: plan.outH,
+          aspectRatio: plan.aspectRatio,
+          fitMode: plan.fitMode,
+          outputHD: plan.outputHD,
+          cached: true
+        });
+      }
+
+      if (options.resizeExportVideo) {
+        const customOut = await options.resizeExportVideo({
+          sourceFilePath,
+          destFilePath,
+          aspectRatio: plan.aspectRatio,
+          fitMode: plan.fitMode,
+          outputHD: plan.outputHD
+        });
+        return res.json({
+          ok: true,
+          outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(destFileName)}`,
+          outW: customOut.outW,
+          outH: customOut.outH,
+          aspectRatio: plan.aspectRatio,
+          fitMode: plan.fitMode,
+          outputHD: plan.outputHD,
+          cached: false
+        });
+      }
+
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          sourceFilePath,
+          '-filter_complex',
+          plan.filterComplex,
+          '-map',
+          plan.outputLabel,
+          '-map',
+          '0:a?',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '20',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'copy',
+          '-movflags',
+          '+faststart',
+          destFilePath
+        ],
+        { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 }
+      );
+
+      if (!fs.existsSync(destFilePath) || fs.statSync(destFilePath).size <= 0) {
+        return res.status(500).json({ ok: false, error: 'Resized video export produced empty file.' });
+      }
+
+      return res.json({
+        ok: true,
+        outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(destFileName)}`,
+        outW: plan.outW,
+        outH: plan.outH,
+        aspectRatio: plan.aspectRatio,
+        fitMode: plan.fitMode,
+        outputHD: plan.outputHD,
+        cached: false
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to resize video for export.'
+      });
+    }
   });
 
   // ============================================================================

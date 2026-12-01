@@ -29,6 +29,8 @@ import {
 } from './geminiKeyPoolRotator';
 import {
   resolveSentenceBounds,
+  resolveUploadedVideoTargetPlan,
+  buildOriginalRecapResizeExportPlan,
   countVisualSubtitleChars,
   computeMaxVisualCharsForFrame,
   enforceNonOverlappingSubtitleTimeline,
@@ -37,6 +39,7 @@ import {
   buildSubtitleAssText,
   buildOriginalRecapVideoEditFilters
 } from './promptsAndRules';
+import { ORIGINAL_RECAP_WORK_DIR } from './originalRecapService';
 
 test('resolveWorkerConfig enforces defaults, Edge cap (<=30), autoRenderWorkers, and lower device/provider limits', () => {
   assert.deepEqual(DEFAULT_WORKER_CONFIG, {
@@ -874,7 +877,7 @@ test('Pro Director subtitles match Original Recap 74-char cue sizing and 150s ta
     1280,
     'Burmese'
   );
-  const intactDialogues = intactPortraitAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  const intactDialogues = intactPortraitAss.split('\n').filter((l) => l.includes(',Default,,'));
   assert.equal(intactDialogues.length, 1);
   assert.ok(intactPortraitAss.includes(',47,'), 'Expected default 720x1280 fontSize=47 matching computeAssSubtitleFontSize(40, 720, 1280)');
 
@@ -884,7 +887,7 @@ test('Pro Director subtitles match Original Recap 74-char cue sizing and 150s ta
     1280,
     'Burmese'
   );
-  const dialogueLines = portraitAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  const dialogueLines = portraitAss.split('\n').filter((l) => l.includes(',Default,,'));
   assert.equal(dialogueLines.length, 2, `Expected 2 balanced cues on 9:16 portrait, got ${dialogueLines.length}`);
 
   // Short sentence remains single cue
@@ -894,15 +897,15 @@ test('Pro Director subtitles match Original Recap 74-char cue sizing and 150s ta
   );
   assert.equal(shortOnly.length, 1);
 
-  // 2:30 (150s) target duration yields >= 40 sentences so output reaches ~2:05-2:30 at real TTS pace
+  // 2:30 (150s) target duration yields ~29..36 sentences so real Burmese TTS (~4.5s/sentence) lands tightly on ~130-162s (not 4+ min)
   const bounds150 = resolveSentenceBounds({
     targetLength: 'Medium',
     targetDurationSec: 150,
     sourceDurationSec: 150
   });
   assert.equal(bounds150.targetDurationSec, 150);
-  assert.ok(bounds150.minSentences >= 40, `Expected minSentences >= 40 for 150s video, got ${bounds150.minSentences}`);
-  assert.ok(bounds150.maxSentences >= 50, `Expected maxSentences >= 50 for 150s video, got ${bounds150.maxSentences}`);
+  assert.ok(bounds150.minSentences >= 26 && bounds150.minSentences <= 32, `Expected minSentences 26..32 for 150s video, got ${bounds150.minSentences}`);
+  assert.ok(bounds150.maxSentences >= 33 && bounds150.maxSentences <= 38, `Expected maxSentences 33..38 for 150s video, got ${bounds150.maxSentences}`);
 });
 
 test('Worker speed presets and sanitizeWorkerUiOverrides enforce bounds and preset detection', () => {
@@ -1056,7 +1059,7 @@ test('Pro Director subtitles prevent overlapping ASS timestamps and 2-line visua
   });
   const dialogues = assText
     .split('\n')
-    .filter((line) => line.startsWith('Dialogue: 0,'))
+    .filter((line) => line.includes(',Default,,'))
     .map((line) => {
       const parts = line.split(',');
       return {
@@ -1116,7 +1119,7 @@ test('Pro Director subtitles prevent overlapping ASS timestamps and 2-line visua
     'Burmese',
     { style: 'box_black', fontSize: 40 }
   );
-  const wideDialogues = wideAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  const wideDialogues = wideAss.split('\n').filter((l) => l.includes(',Default,,'));
   assert.equal(wideDialogues.length, 2, 'Expected 46-visual-char cue to split into 2 single-line cues on portrait');
 
   // 4) Larger user fontSize (e.g. 52) tightens the visual char budget so lines still stay single-line
@@ -1134,7 +1137,7 @@ test('Pro Director subtitles prevent overlapping ASS timestamps and 2-line visua
     'Burmese',
     { style: 'box_black', fontSize: 52 }
   );
-  const largeFontDialogues = largeFontAss.split('\n').filter((l) => l.startsWith('Dialogue: 0,'));
+  const largeFontDialogues = largeFontAss.split('\n').filter((l) => l.includes(',Default,,'));
   assert.equal(largeFontDialogues.length, 2, 'Expected larger fontSize=52 to tighten visual limit and split 40-visual-char cue');
 
   // 5) Direct enforceNonOverlappingSubtitleTimeline handles unsorted & colliding intervals
@@ -1429,8 +1432,451 @@ test('Pro Director Flow restricts Admin Panel API Key Pool strictly to aungkyawb
   }
 });
 
+test('Pro Director subtitles default to black rounded pill box and align center 1:1 on top of Blur bar', async () => {
+  const { computeAlignedSubtitlePosY } = await import('./promptsAndRules.ts');
+  const { measureOriginalRecapCueBoxesWithPango } = await import('./originalRecapService.ts');
 
+  // 1) Exact 1:1 Y alignment with Live Preview (Blur bar at y=61%, h=5% => center 63.5% => 813px on 1280px height)
+  assert.equal(computeAlignedSubtitlePosY(63.5, 1280), 813);
+  assert.equal(computeAlignedSubtitlePosY(undefined, 1280), Math.round(0.74 * 1280));
+  assert.equal(computeAlignedSubtitlePosY(90, 1280), Math.round(0.82 * 1280));
 
+  // 2) Default buildSubtitleAssText uses black #000000 smooth rounded pill (BoxBg Layer 0 + Default Layer 1, never BorderStyle=3)
+  const sampleCue = 'အဲ့ဒီကလေးတစ္ဆေလေးရဲ့ မျက်လုံးတွေက အမည်းရောင်ကြီးဖြစ်နေပြီး';
+  const assWithPango = buildSubtitleAssText(
+    [{ sentenceIndex: 1, text: sampleCue, startSec: 0, endSec: 4.0 }],
+    720,
+    1280,
+    'Burmese',
+    {
+      positionY: 63.5,
+      measureBoxes: measureOriginalRecapCueBoxesWithPango
+    }
+  );
+  assert.ok(assWithPango.includes('Style: BoxBg,Arial,20,&H28000000,'), 'Expected default black box color #000000');
+  assert.ok(!assWithPango.includes(',3,10,0,2,'), 'Must not emit legacy sharp square BorderStyle=3 box');
+  assert.ok(
+    assWithPango.includes('Dialogue: 0,0:00:00.00,0:00:04.00,BoxBg,,0,0,0,,{\\an5\\pos(360,813)\\p1}'),
+    'Expected rounded Bezier pill path on Layer 0 centered exactly at (360,813)'
+  );
+  assert.ok(
+    assWithPango.includes('Dialogue: 1,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an5\\pos(360,813)\\q0}'),
+    'Expected subtitle text on Layer 1 centered identically at (360,813)'
+  );
 
+  // 3) Outline mode explicitly suppresses BoxBg dialogues
+  const outlineAss = buildSubtitleAssText(
+    [{ sentenceIndex: 1, text: sampleCue, startSec: 0, endSec: 4.0 }],
+    720,
+    1280,
+    'Burmese',
+    { style: 'outline_black', positionY: 63.5 }
+  );
+  assert.ok(!outlineAss.includes(',BoxBg,,'), 'Outline mode must not emit BoxBg pill dialogues');
+  assert.ok(outlineAss.includes('{\\an5\\pos(360,813)\\q0}'), 'Outline mode must still center on (360,813)');
+
+  // 4) Real PangoCairo measurement returns tight positive pixel dimensions fitting within portrait width
+  const measured = measureOriginalRecapCueBoxesWithPango([sampleCue], 33, 634, 'Padauk Bold');
+  assert.equal(measured.length, 1);
+  assert.ok(measured[0].w > 120 && measured[0].w <= 650, `Expected compact Pango width, got ${measured[0].w}`);
+  assert.ok(measured[0].h >= 36 && measured[0].h <= 110, `Expected single-line Pango height, got ${measured[0].h}`);
+});
+
+test('Target Length enforcement keeps Short/Medium/Long accurately bounded across upload, script, and voiceover assembly', async () => {
+  const {
+    resolveUploadedVideoTargetPlan,
+    enforceTargetSentenceBudget,
+    computeTargetDurationPaceFactor,
+    estimateSpeechDurationSec
+  } = await import('./promptsAndRules.ts');
+  const { generateOriginalRecap } = await import('./originalRecapService.ts');
+
+  // 1) Uploading a 10-minute (600s) movie while Medium (150s) is selected MUST keep Medium (150s), NOT hijack to 600s Long
+  const keepMedium = resolveUploadedVideoTargetPlan({
+    sourceDurationSec: 600,
+    currentTargetLength: 'Medium',
+    currentTargetDurationSec: 150
+  });
+  assert.equal(keepMedium.targetLength, 'Medium');
+  assert.equal(keepMedium.targetDurationSec, 150);
+
+  // Uploading a 5-minute movie while Short (60s) is selected keeps Short (60s)
+  const keepShort = resolveUploadedVideoTargetPlan({
+    sourceDurationSec: 300,
+    currentTargetLength: 'Short',
+    currentTargetDurationSec: 60
+  });
+  assert.equal(keepShort.targetLength, 'Short');
+  assert.equal(keepShort.targetDurationSec, 60);
+
+  // Uploading a 45s clip while Medium (150s) is selected clamps cleanly to 45s
+  const clampShortClip = resolveUploadedVideoTargetPlan({
+    sourceDurationSec: 45,
+    currentTargetLength: 'Medium',
+    currentTargetDurationSec: 150
+  });
+  assert.equal(clampShortClip.targetDurationSec, 45);
+  assert.equal(clampShortClip.targetLength, 'Short');
+
+  // 2) Sentence bounds calibrate Short(60s), Medium(150s), Long(300s) to realistic ~4.5s/sentence pace
+  const bShort = resolveSentenceBounds({ targetLength: 'Short', sourceDurationSec: 600 });
+  const bMed = resolveSentenceBounds({ targetLength: 'Medium', sourceDurationSec: 600 });
+  const bLong = resolveSentenceBounds({ targetLength: 'Long', sourceDurationSec: 600 });
+  assert.equal(bShort.targetDurationSec, 60);
+  assert.equal(bMed.targetDurationSec, 150);
+  assert.equal(bLong.targetDurationSec, 300);
+  assert.ok(bShort.maxSentences <= 16, `Short maxSentences too high: ${bShort.maxSentences}`);
+  assert.ok(bMed.maxSentences <= 38, `Medium maxSentences too high: ${bMed.maxSentences}`);
+  assert.ok(bLong.maxSentences <= 76, `Long maxSentences too high: ${bLong.maxSentences}`);
+
+  // 3) enforceTargetSentenceBudget trims bloated 58-sentence draft (~280s) for Medium (150s) while preserving opening & ending
+  const bloatedDraft = Array.from({ length: 58 }, (_, i) => ({
+    index: i + 1,
+    text: `အခန်း ${i + 1} မှာတော့ ဇာတ်ကောင်က လျှို့ဝှက်ချက်ကြီးတစ်ခုကို စတင်ရှာဖွေတွေ့ရှိလိုက်ပြီး ချက်ချင်းလှုပ်ရှားလိုက်ပါတယ်။`,
+    refSec: Number((i * 10 + 2).toFixed(2)),
+    visualHint: `Scene beat ${i + 1}`
+  }));
+  const trimmedMed = enforceTargetSentenceBudget(bloatedDraft, bMed, 'Burmese');
+  assert.equal(trimmedMed.trimmed, true);
+  assert.ok(trimmedMed.sentences.length <= bMed.maxSentences, `Expected <= ${bMed.maxSentences} sentences, got ${trimmedMed.sentences.length}`);
+  assert.ok(trimmedMed.estimatedSecAfter <= bMed.targetDurationSec * 1.12, `Expected <= ${bMed.targetDurationSec * 1.12}s, got ${trimmedMed.estimatedSecAfter}s`);
+  assert.equal(trimmedMed.sentences[0].text, bloatedDraft[0].text, 'Must preserve opening sentence');
+  assert.equal(
+    trimmedMed.sentences[trimmedMed.sentences.length - 1].text,
+    bloatedDraft[bloatedDraft.length - 1].text,
+    'Must preserve ending sentence'
+  );
+  // Strictly chronological & sequentially re-indexed 1..N
+  for (let i = 0; i < trimmedMed.sentences.length; i++) {
+    assert.equal(trimmedMed.sentences[i].index, i + 1);
+    if (i > 0) {
+      assert.ok(trimmedMed.sentences[i].refSec > trimmedMed.sentences[i - 1].refSec);
+    }
+  }
+
+  // 4) computeTargetDurationPaceFactor leaves <=8% excess untouched (1.0x) and gently paces larger overruns (<=1.22x)
+  assert.equal(computeTargetDurationPaceFactor(158, 150), 1.0);
+  assert.equal(computeTargetDurationPaceFactor(174, 150), 1.16);
+  assert.equal(computeTargetDurationPaceFactor(220, 150), 1.22);
+
+  // 5) End-to-end generateOriginalRecap enforces Short (60s) Target Length even when AI returns 30 verbose sentences
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'target-len-e2e-'));
+  try {
+    const fakeVideo = path.join(tmpDir, 'movie_5min.mp4');
+    fs.writeFileSync(fakeVideo, 'fake');
+    let stage4Calls = 0;
+
+    const res = await generateOriginalRecap(
+      {
+        videoInput: fakeVideo,
+        category: 'Movie / Series',
+        narrationTone: 'Dramatic',
+        scriptStyle: 'Fast Recap',
+        targetLength: 'Short',
+        targetDurationSec: 60,
+        targetLanguage: 'Burmese',
+        voiceId: 'my-MM-ThihaNeural'
+      },
+      {
+        jobId: 'target_len_test_1',
+        adapters: {
+          resolveVideoPath: async () => fakeVideo,
+          resolveOptionalAudioPath: async () => null,
+          probeVideo: async () => ({ width: 1280, height: 720, durationSec: 300, fps: 25, hasAudio: true }),
+          extractVideoWindow: async (_src, _w, dest) => {
+            fs.writeFileSync(dest, 'win');
+            return dest;
+          },
+          detectShotCuts: async () => [0, 15, 30, 45, 60, 75, 90],
+          generateJsonWithVideo: async (prompt) => {
+            if (prompt.includes('Scene Observer')) {
+              return JSON.stringify({
+                summary: 'Window events.',
+                beats: [
+                  { relStartSec: 2, relEndSec: 20, visualAction: 'Opening scene', dialogueOrSound: 'ambient', importance: 'high' },
+                  { relStartSec: 25, relEndSec: 55, visualAction: 'Middle conflict', dialogueOrSound: 'tense', importance: 'high' },
+                  { relStartSec: 60, relEndSec: 85, visualAction: 'Climax reveal', dialogueOrSound: 'dramatic', importance: 'high' }
+                ]
+              });
+            }
+            return JSON.stringify({ matches: [] });
+          },
+          generateJsonText: async (prompt) => {
+            if (prompt.includes('Master Story Architect')) {
+              return JSON.stringify({
+                suggestedTitle: 'စမ်းသပ်ဇာတ်ကား',
+                masterSummary: 'Full movie arc from start to finish.'
+              });
+            }
+            if (prompt.includes('Lead Recap Scriptwriter')) {
+              stage4Calls++;
+              // Intentionally return bloated 30-sentence script (~145s) on first try AND still slightly long on condense
+              const count = stage4Calls === 1 ? 30 : 22;
+              return JSON.stringify({
+                sentences: Array.from({ length: count }, (_, i) => ({
+                  index: i + 1,
+                  text: `ဇာတ်ဝင်ခန်း ${i + 1} မှာတော့ အဓိကဇာတ်ကောင်က အန္တရာယ်ကြားထဲကနေ ဉာဏ်ပညာနဲ့ ဖြတ်ကျော်သွားခဲ့ပါတယ်။`,
+                  refSec: Number((5 + i * (285 / count)).toFixed(2)),
+                  visualHint: `Action beat ${i + 1}`
+                }))
+              });
+            }
+            if (prompt.includes('Original Recap Script Editor')) {
+              // Intentionally try to bloat sentence to verify anti-bloat guard keeps concise text
+              return JSON.stringify({
+                text: 'ဒီအခန်းထဲမှာတော့ ဇာတ်ကောင်က အရမ်းကို ကြောက်မက်ဖွယ်ကောင်းတဲ့ အဖြစ်အပျက်ကြီးတွေနဲ့ ရင်ဆိုင်ကြုံတွေ့နေရပြီးတော့ နောက်ဆုံးမှာ အသက်လုပြေးရမယ့် အခြေအနေထိ ရောက်ရှိသွားခဲ့ရပါတော့တယ်ဗျာ။'
+              });
+            }
+            return JSON.stringify({ matches: [] });
+          },
+          synthesizeSentenceVoiceover: async ({ text, destWavPath }) => {
+            fs.writeFileSync(destWavPath, 'wav');
+            return {
+              wavPath: destWavPath,
+              durationSec: estimateSpeechDurationSec(text, 'Burmese')
+            };
+          },
+          applyTempoToAudio: async (_inWav, outWav, filter) => {
+            fs.writeFileSync(outWav, 'wav');
+            const m = filter.match(/atempo=([0-9.]+)/);
+            const ratio = m ? Number(m[1]) : 1.0;
+            return { wavPath: outWav, durationSec: Number((4.8 / ratio).toFixed(3)) };
+          },
+          assembleVoiceoverMaster: async (clips, outWav) => {
+            fs.writeFileSync(outWav, 'master');
+            return { wavPath: outWav, durationSec: clips.length * 4.5 };
+          },
+          renderFinalVideo: async ({ outputVideoPath }) => {
+            fs.writeFileSync(outputVideoPath, 'mp4');
+            return outputVideoPath;
+          }
+        }
+      }
+    );
+
+    assert.equal(res.success, true, `Expected pipeline success, got error: ${res.error}`);
+    assert.ok(res.outputVideo, 'Expected outputVideo path');
+    assert.ok(stage4Calls >= 2, 'Expected AI condense revision pass when draft exceeded Target Length');
+    assert.ok(
+      res.sentences.length <= bShort.maxSentences,
+      `Expected final sentence count <= ${bShort.maxSentences} for Short (60s), got ${res.sentences.length}`
+    );
+    const totalTimelineSec = res.voiceoverTimeline.reduce((sum, item) => sum + item.voiceDurationSec, 0);
+    assert.ok(
+      totalTimelineSec <= 70,
+      `Expected Short (60s) final voiceover timeline <= 70s, got ${totalTimelineSec.toFixed(1)}s`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Target Length Original (မူရင်းအတိုင်း) matches exact uploaded video duration for short and long videos', () => {
+  const shortPlan = resolveUploadedVideoTargetPlan({
+    sourceDurationSec: 42,
+    currentTargetLength: 'Original',
+    currentTargetDurationSec: 150
+  });
+  assert.equal(shortPlan.targetLength, 'Original');
+  assert.equal(shortPlan.targetDurationSec, 42);
+  assert.ok(shortPlan.badgeLabel.includes('Original:'), `Expected Original badge, got ${shortPlan.badgeLabel}`);
+
+  const longPlan = resolveUploadedVideoTargetPlan({
+    sourceDurationSec: 620,
+    currentTargetLength: 'Original',
+    currentTargetDurationSec: 150
+  });
+  assert.equal(longPlan.targetLength, 'Original');
+  assert.equal(longPlan.targetDurationSec, 620);
+
+  const bounds = resolveSentenceBounds({
+    targetLength: 'Original',
+    sourceDurationSec: 420
+  });
+  assert.equal(bounds.targetDurationSec, 420);
+  assert.ok(bounds.minSentences >= 70, `Expected proportional minSentences for 420s Original, got ${bounds.minSentences}`);
+  assert.ok(bounds.maxSentences >= bounds.minSentences, 'Expected maxSentences >= minSentences');
+});
+
+test('buildOriginalRecapResizeExportPlan computes accurate output dimensions, FFmpeg filters, and deterministic cache tags', () => {
+  const pad16x9 = buildOriginalRecapResizeExportPlan({
+    srcW: 720,
+    srcH: 1280,
+    aspectRatio: '16:9',
+    fitMode: 'pad',
+    outputHD: false
+  });
+  assert.equal(pad16x9.outW, 1280);
+  assert.equal(pad16x9.outH, 720);
+  assert.equal(pad16x9.tag, '16x9_pad_720p');
+  assert.ok(pad16x9.filterComplex.includes('boxblur='), 'Expected blur-pad filter for pad mode');
+  assert.ok(pad16x9.filterComplex.includes('1280:720'), 'Expected 1280x720 dimensions in filter');
+
+  const crop16x9Hd = buildOriginalRecapResizeExportPlan({
+    srcW: 720,
+    srcH: 1280,
+    aspectRatio: '16:9',
+    fitMode: 'crop',
+    outputHD: true
+  });
+  assert.equal(crop16x9Hd.outW, 1920);
+  assert.equal(crop16x9Hd.outH, 1080);
+  assert.equal(crop16x9Hd.tag, '16x9_crop_1080p');
+  assert.ok(crop16x9Hd.filterComplex.includes('crop=1920:1080'), 'Expected crop filter for crop mode');
+
+  const square = buildOriginalRecapResizeExportPlan({
+    srcW: 720,
+    srcH: 1280,
+    aspectRatio: '1:1',
+    fitMode: 'pad',
+    outputHD: false
+  });
+  assert.equal(square.outW, 720);
+  assert.equal(square.outH, 720);
+  assert.equal(square.tag, '1x1_pad_720p');
+
+  const origHd = buildOriginalRecapResizeExportPlan({
+    srcW: 720,
+    srcH: 1280,
+    aspectRatio: 'original',
+    fitMode: 'pad',
+    outputHD: true
+  });
+  assert.equal(origHd.outW, 1080);
+  assert.equal(origHd.outH, 1920);
+  assert.equal(origHd.tag, 'original_pad_1080p');
+});
+
+test('POST /api/original-recap/export-size enforces allowlists/path-safety and re-frames real MP4 via FFmpeg with caching', async () => {
+  const express = (await import('express')).default;
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/original-recap', createOriginalRecapRouter());
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  fs.mkdirSync(ORIGINAL_RECAP_WORK_DIR, { recursive: true });
+  const rand = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+  const masterFilename = `orig_test_resize_${rand}.mp4`;
+  const masterPath = path.join(ORIGINAL_RECAP_WORK_DIR, masterFilename);
+  const createdFiles = [masterPath];
+
+  try {
+    // 1. Reject invalid aspectRatio
+    const badRatioRes = await fetch(`${baseUrl}/api/original-recap/export-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: masterFilename, aspectRatio: '99:1', fitMode: 'pad', outputHD: false })
+    });
+    assert.equal(badRatioRes.status, 400);
+
+    // 2. Reject path traversal & non-orig filenames
+    for (const badName of ['../etc/passwd', 'foo/bar.mp4', 'not_orig_video.mp4', 'orig_bad;rm.mp4']) {
+      const badRes = await fetch(`${baseUrl}/api/original-recap/export-size`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: badName, aspectRatio: '16:9', fitMode: 'pad', outputHD: false })
+      });
+      assert.equal(badRes.status, 400, `Expected 400 for unsafe filename: ${badName}`);
+    }
+
+    // 3. Return 404 for nonexistent orig_ file
+    const missingRes = await fetch(`${baseUrl}/api/original-recap/export-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: `orig_missing_${rand}.mp4`, aspectRatio: '16:9', fitMode: 'pad', outputHD: false })
+    });
+    assert.equal(missingRes.status, 404);
+
+    // 4. Generate a real 0.4s 720x1280 test MP4 with audio
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=navy:s=720x1280:d=0.4:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest',
+      masterPath
+    ]);
+
+    // 5. Convert 9:16 master -> 16:9 Blur Pad 720p
+    const convRes = await fetch(`${baseUrl}/api/original-recap/export-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: masterFilename, aspectRatio: '16:9', fitMode: 'pad', outputHD: false })
+    });
+    assert.equal(convRes.status, 200);
+    const convJson = (await convRes.json()) as {
+      ok: boolean;
+      outputVideoUrl: string;
+      outW: number;
+      outH: number;
+      cached: boolean;
+    };
+    assert.equal(convJson.ok, true);
+    assert.equal(convJson.outW, 1280);
+    assert.equal(convJson.outH, 720);
+    assert.equal(convJson.cached, false);
+    const convertedName = path.basename(convJson.outputVideoUrl);
+    assert.equal(convertedName, `orig_test_resize_${rand}_size_16x9_pad_720p.mp4`);
+    const convertedPath = path.join(ORIGINAL_RECAP_WORK_DIR, convertedName);
+    createdFiles.push(convertedPath);
+    assert.ok(fs.existsSync(convertedPath), 'Expected converted MP4 on disk');
+
+    // Verify real ffprobe dimensions + audio preservation
+    const { stdout: probeOut } = await execFileAsync('ffprobe', [
+      '-v', 'error',
+      '-show_entries', 'stream=codec_type,width,height',
+      '-of', 'json',
+      convertedPath
+    ]);
+    const probeJson = JSON.parse(probeOut) as { streams: Array<{ codec_type: string; width?: number; height?: number }> };
+    const vStream = probeJson.streams.find((s) => s.codec_type === 'video');
+    const aStream = probeJson.streams.find((s) => s.codec_type === 'audio');
+    assert.equal(vStream?.width, 1280);
+    assert.equal(vStream?.height, 720);
+    assert.ok(aStream, 'Expected audio stream to be preserved via -c:a copy');
+
+    // 6. Second identical request hits disk cache immediately
+    const cachedRes = await fetch(`${baseUrl}/api/original-recap/export-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: masterFilename, aspectRatio: '16:9', fitMode: 'pad', outputHD: false })
+    });
+    assert.equal(cachedRes.status, 200);
+    const cachedJson = (await cachedRes.json()) as { cached: boolean; outputVideoUrl: string };
+    assert.equal(cachedJson.cached, true);
+    assert.equal(cachedJson.outputVideoUrl, convJson.outputVideoUrl);
+
+    // 7. Re-exporting from an already-resized filename strips _size_ suffix cleanly (no double-encoding chain)
+    const squareRes = await fetch(`${baseUrl}/api/original-recap/export-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: convertedName, aspectRatio: '1:1', fitMode: 'crop', outputHD: false })
+    });
+    assert.equal(squareRes.status, 200);
+    const squareJson = (await squareRes.json()) as { outputVideoUrl: string; outW: number; outH: number };
+    assert.equal(squareJson.outW, 720);
+    assert.equal(squareJson.outH, 720);
+    const squareName = path.basename(squareJson.outputVideoUrl);
+    assert.equal(squareName, `orig_test_resize_${rand}_size_1x1_crop_720p.mp4`);
+    createdFiles.push(path.join(ORIGINAL_RECAP_WORK_DIR, squareName));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    for (const f of createdFiles) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {}
+    }
+  }
+});
 
 

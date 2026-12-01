@@ -31,6 +31,8 @@ import {
   isLowImportanceOrFillerBeat,
   createSceneMatchFallback,
   computeVoiceoverTempoMatch,
+  computeTargetDurationPaceFactor,
+  enforceTargetSentenceBudget,
   computeVisualClipSyncPlan,
   buildAtempoFilterChain,
   estimateSpeechDurationSec,
@@ -61,6 +63,7 @@ import {
 import {
   ORIGINAL_RECAP_WORK_DIR,
   createDefaultOriginalRecapAdapters,
+  measureOriginalRecapCueBoxesWithPango,
   type VideoProbeInfo,
   type OriginalRecapAdapters
 } from './originalRecapService.ts';
@@ -1148,7 +1151,41 @@ export async function runOriginalRecapWorkers(
         warnings.push(...validated.warnings);
 
         const minExpandThreshold = Math.floor(bounds.minSentences * 0.85);
+        const initialEstSec = validated.sentences.reduce(
+          (sum, s) => sum + estimateSpeechDurationSec(s.text, params.targetLanguage),
+          0
+        );
         if (
+          validated.sentences.length > bounds.maxSentences ||
+          initialEstSec > bounds.targetDurationSec * 1.15
+        ) {
+          try {
+            const condensePrompt = `${stage4Prompt}
+
+CRITICAL TARGET LENGTH CONDENSE REVISION (Lead Recap Scriptwriter Agent):
+Your previous draft had ${validated.sentences.length} sentences (~${Math.round(initialEstSec)}s), which exceeds the strict Target Length of ${Math.round(bounds.targetDurationSec)}s.
+Rewrite a tighter chronological recap covering the ENTIRE ${probe.durationSec.toFixed(1)}s video in strictly ${bounds.minSentences} to ${bounds.maxSentences} concise spoken sentences (~${Math.round(bounds.targetDurationSec)} seconds spoken duration).`;
+            const condensedRaw = await adapters.generateJsonText(condensePrompt, cfg.requestTimeoutMs);
+            const condensedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(condensedRaw);
+            if (Array.isArray(condensedParsed?.sentences) && condensedParsed.sentences.length > 0) {
+              const condensedVal = validateGeneratedSentences(
+                condensedParsed,
+                probe.durationSec,
+                params.targetLanguage
+              );
+              const condensedEst = condensedVal.sentences.reduce(
+                (sum, s) => sum + estimateSpeechDurationSec(s.text, params.targetLanguage),
+                0
+              );
+              if (condensedVal.sentences.length >= 2 && condensedEst < initialEstSec) {
+                validated = condensedVal;
+                warnings.push(...condensedVal.warnings);
+              }
+            }
+          } catch {
+            // Fall through to deterministic budget guard below
+          }
+        } else if (
           params.minSentences === undefined &&
           probe.durationSec >= 45 &&
           validated.sentences.length >= 6 &&
@@ -1158,8 +1195,8 @@ export async function runOriginalRecapWorkers(
             const expandPrompt = `${stage4Prompt}
 
 CRITICAL EXPANSION REVISION (Lead Recap Scriptwriter Agent):
-Your previous draft only had ${validated.sentences.length} sentences, which is too short (~${Math.round(validated.sentences.length * 3.8)}s) for the target ${Math.round(bounds.targetDurationSec)}s recap.
-Re-write and expand the FULL chronological narration covering the ENTIRE ${probe.durationSec.toFixed(1)}s video so that you produce between ${bounds.minSentences} and ${bounds.maxSentences} detailed spoken sentences (~${Math.round(bounds.targetDurationSec)} seconds spoken duration).`;
+Your previous draft only had ${validated.sentences.length} sentences, which is too short (~${Math.round(initialEstSec)}s) for the target ${Math.round(bounds.targetDurationSec)}s recap.
+Re-write and expand the FULL chronological narration covering the ENTIRE ${probe.durationSec.toFixed(1)}s video so that you produce between ${bounds.minSentences} and ${bounds.maxSentences} concise spoken sentences (~${Math.round(bounds.targetDurationSec)} seconds spoken duration).`;
             const expandedRaw = await adapters.generateJsonText(expandPrompt, cfg.requestTimeoutMs);
             const expandedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(expandedRaw);
             if (Array.isArray(expandedParsed?.sentences) && expandedParsed.sentences.length > validated.sentences.length) {
@@ -1174,7 +1211,18 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
           }
         }
 
-        return validated.sentences.slice().sort((a, b) => a.index - b.index);
+        const budgeted = enforceTargetSentenceBudget(
+          validated.sentences,
+          bounds,
+          params.targetLanguage
+        );
+        if (budgeted.trimmed) {
+          warnings.push(
+            `Target Length (${Math.round(bounds.targetDurationSec)}s) guard condensed script from ${validated.sentences.length} sentences (~${Math.round(budgeted.estimatedSecBefore)}s) to ${budgeted.sentences.length} sentences (~${Math.round(budgeted.estimatedSecAfter)}s).`
+          );
+        }
+
+        return budgeted.sentences;
       }
     });
     params.controller?._attachManager(null);
@@ -1246,10 +1294,11 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
             'Sanitized edited sentence text is empty.'
           );
         }
+        const isBloated = cleanEdited.length > Math.round(s.text.length * 1.25) + 12;
         return {
           ...s,
           originalText: s.text,
-          text: cleanEdited,
+          text: isBloated ? s.text : cleanEdited,
           refSec: s.refSec,
           visualHint: s.visualHint
         } satisfies GeneratedSentenceItem;
@@ -1834,20 +1883,53 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
     const renderPairs: Array<{ match: SceneMatchItem; voiceItem: VoiceoverTimelineItem }> = [];
     let runningTimelineSec = 0;
 
+    const preTargetTotalSec = orderedTtsClips.reduce((sum, c) => sum + c.audioDurationSec, 0);
+    const targetPaceFactor = computeTargetDurationPaceFactor(
+      preTargetTotalSec,
+      bounds.targetDurationSec
+    );
+    if (targetPaceFactor > 1.02) {
+      warnings.push(
+        `Applied smooth ${targetPaceFactor.toFixed(2)}x voiceover pace to align ${preTargetTotalSec.toFixed(1)}s narration with Target Length (${Math.round(bounds.targetDurationSec)}s).`
+      );
+    }
+
     for (const clip of orderedTtsClips) {
       const s = clip.pair.sentence;
       const m = clip.pair.match;
       const visualDur = Number(Math.max(0.2, m.absEndSec - m.absStartSec).toFixed(3));
+
+      let clipAudioPath = clip.audioPath;
+      let clipAudioDur = clip.audioDurationSec;
+      let effectiveTempo = clip.tempoRatio;
+      if (targetPaceFactor > 1.02) {
+        const paceOutPath = path.join(
+          ORIGINAL_RECAP_WORK_DIR,
+          `${jobId}_w_vo_target_${clip.sentenceIndex}.wav`
+        );
+        const paced = await adapters.applyTempoToAudio(
+          clipAudioPath,
+          paceOutPath,
+          buildAtempoFilterChain(targetPaceFactor)
+        );
+        clipAudioPath = paced.wavPath;
+        clipAudioDur = Number(paced.durationSec.toFixed(3));
+        effectiveTempo = Number((clip.tempoRatio * targetPaceFactor).toFixed(4));
+        if (clipAudioPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+          tempFilesToCleanup.push(clipAudioPath);
+        }
+      }
+
       const voiceStartSec = Number(runningTimelineSec.toFixed(3));
-      const voiceEndSec = Number((runningTimelineSec + clip.audioDurationSec).toFixed(3));
+      const voiceEndSec = Number((runningTimelineSec + clipAudioDur).toFixed(3));
       runningTimelineSec = voiceEndSec;
 
       assemblyItems.push({
         sentenceIndex: clip.sentenceIndex,
-        audioPath: clip.audioPath,
+        audioPath: clipAudioPath,
         startSec: voiceStartSec,
         endSec: voiceEndSec,
-        durationSec: clip.audioDurationSec
+        durationSec: clipAudioDur
       });
 
       const voItem: VoiceoverTimelineItem = {
@@ -1855,14 +1937,14 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
         text: s.text,
         voiceStartSec,
         voiceEndSec,
-        voiceDurationSec: clip.audioDurationSec,
+        voiceDurationSec: clipAudioDur,
         visualStartSec: m.absStartSec,
         visualEndSec: m.absEndSec,
         visualDurationSec: visualDur,
-        tempoRatio: clip.tempoRatio,
+        tempoRatio: effectiveTempo,
         rawVoiceDurationSec: clip.rawDurationSec
       };
-      clipPathsInOrder.push(clip.audioPath);
+      clipPathsInOrder.push(clipAudioPath);
       builtTimeline.push(voItem);
       renderPairs.push({ match: m, voiceItem: voItem });
     }
@@ -1946,7 +2028,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
       outputEditPlan.outH,
       subFontSizePx,
       subMarginH,
-      renderCfg.editSettings?.subtitleStyle === 'box_black'
+      renderCfg.editSettings?.subtitleStyle !== 'outline_black'
     );
     let builtSubtitles = buildSubtitleTimeline(voiceoverTimeline, {
       maxCharsPerCue: subMaxChars,
@@ -2023,7 +2105,8 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
             textColor: renderCfg.editSettings?.subtitleTextColor,
             watermarkText: renderCfg.editSettings?.watermarkText,
             timedTexts: renderCfg.editSettings?.timedTexts,
-            totalDurationSec: assembled.durationSec
+            totalDurationSec: assembled.durationSec,
+            measureBoxes: measureOriginalRecapCueBoxesWithPango
           }
         );
         assFilePath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_subtitles.ass`);

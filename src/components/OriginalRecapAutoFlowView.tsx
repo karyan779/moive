@@ -40,7 +40,7 @@ import {
   computeFlowProgressPercent,
   buildSubtitleSrtText,
   isBurmeseLanguage,
-  computeAutoTargetDurationFromSource,
+  resolveUploadedVideoTargetPlan,
   formatDurationMinSec,
   resolveOriginalRecapVoiceSpec,
   type OriginalRecapCategory,
@@ -49,7 +49,8 @@ import {
   type TargetLength,
   type FlowStageStatus,
   type OriginalRecapResult,
-  type OriginalRecapEditSettings
+  type OriginalRecapEditSettings,
+  type ResizeExportAspectRatio
 } from '../originalRecapAutoFlow/promptsAndRules';
 import { extractLocalVideoDurationSec } from '../originalRecapAutoFlow/videoDurationParser';
 import {
@@ -139,10 +140,11 @@ const TARGET_LANGUAGES: { label: string; code: TargetLanguageCode }[] = [
   { label: 'Spanish', code: 'en' }
 ];
 
-const TARGET_LENGTHS: { id: TargetLength; label: string; defaultDurationSec: number }[] = [
-  { id: 'Short', label: 'Short', defaultDurationSec: 60 },
-  { id: 'Medium', label: 'Medium', defaultDurationSec: 150 },
-  { id: 'Long', label: 'Long', defaultDurationSec: 300 }
+const TARGET_LENGTHS: { id: TargetLength; label: string; labelMy?: string; defaultDurationSec: number }[] = [
+  { id: 'Original', label: 'Original', labelMy: 'မူရင်းအတိုင်း', defaultDurationSec: 0 },
+  { id: 'Short', label: 'Short (1m)', defaultDurationSec: 60 },
+  { id: 'Medium', label: 'Medium (2.5m)', defaultDurationSec: 150 },
+  { id: 'Long', label: 'Long (5m)', defaultDurationSec: 300 }
 ];
 
 const ASPECT_RATIO_OPTIONS: { id: AspectRatioMode; label: string; hint: string }[] = [
@@ -151,6 +153,15 @@ const ASPECT_RATIO_OPTIONS: { id: AspectRatioMode; label: string; hint: string }
   { id: '4:5', label: '4:5', hint: 'FB/IG' },
   { id: '16:9', label: '16:9', hint: 'YouTube' },
   { id: '1:1', label: '1:1', hint: 'Square' }
+];
+
+const POST_EXPORT_ASPECT_RATIO_OPTIONS: { id: ResizeExportAspectRatio; label: string; hint: string }[] = [
+  { id: 'original', label: 'Original', hint: 'မူရင်း' },
+  { id: '9:16', label: '9:16', hint: 'TikTok/Reels' },
+  { id: '16:9', label: '16:9', hint: 'YouTube' },
+  { id: '1:1', label: '1:1', hint: 'Square' },
+  { id: '4:5', label: '4:5', hint: 'FB/IG' },
+  { id: '3:4', label: '3:4', hint: 'Portrait' }
 ];
 
 type SettingsTab = 'story' | 'editing' | 'subtitles';
@@ -416,10 +427,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
 
   // Subtitles & Beautiful Fonts settings (live-synced with CanvasVideoEditor)
   const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
-  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleMode>('outline_black');
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleMode>('box_black');
   const [subtitleFontStyle, setSubtitleFontStyle] = useState<BurmeseFontStyle>('Yati_Round');
   const [subtitleFontSize, setSubtitleFontSize] = useState<number>(40);
-  const [subtitlePositionY, setSubtitlePositionY] = useState<number>(84);
+  const [subtitlePositionY, setSubtitlePositionY] = useState<number>(74);
   const [subtitleBoxColor, setSubtitleBoxColor] = useState<string>('#000000');
   const [subtitleTextColor, setSubtitleTextColor] = useState<string>('');
 
@@ -444,6 +455,14 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const [showLogs, setShowLogs] = useState<boolean>(false);
   const [result, setResult] = useState<OriginalRecapResult | null>(null);
   const [outputVideoUrl, setOutputVideoUrl] = useState<string>('');
+  const [baseOutputVideoUrl, setBaseOutputVideoUrl] = useState<string>('');
+  const [exportAspectRatio, setExportAspectRatio] = useState<ResizeExportAspectRatio>('original');
+  const [exportFitMode, setExportFitMode] = useState<FramingFitMode>('pad');
+  const [exportOutputHD, setExportOutputHD] = useState<boolean>(false);
+  const [isExportingSize, setIsExportingSize] = useState<boolean>(false);
+  const [exportSizeError, setExportSizeError] = useState<string>('');
+  const [appliedExportKey, setAppliedExportKey] = useState<string>('original|pad|false');
+  const [appliedExportDims, setAppliedExportDims] = useState<{ outW?: number; outH?: number } | null>(null);
   const [copiedScript, setCopiedScript] = useState<boolean>(false);
   const [isDownloadingMp4, setIsDownloadingMp4] = useState<boolean>(false);
   const [mp4DownloadPct, setMp4DownloadPct] = useState<number>(0);
@@ -471,6 +490,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const videoPreviewUrlRef = useRef<string>('');
   const fileSelectionIdRef = useRef<number>(0);
   const userManuallyEditedDurationRef = useRef<boolean>(false);
+  const targetLengthRef = useRef<TargetLength>(targetLength);
+  const targetDurationSecRef = useRef<number>(targetDurationSec);
+  targetLengthRef.current = targetLength;
+  targetDurationSecRef.current = targetDurationSec;
   const userCustomizedSubtitleLangRef = useRef<boolean>(false);
   const runStartedAtRef = useRef<number>(Date.now());
   const activeJobIdRef = useRef<string>('');
@@ -556,6 +579,13 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
           }
           if (stData.outputVideoUrl) {
             setOutputVideoUrl(stData.outputVideoUrl);
+            setBaseOutputVideoUrl(stData.outputVideoUrl);
+            setExportAspectRatio('original');
+            setExportFitMode('pad');
+            setExportOutputHD(false);
+            setAppliedExportKey('original|pad|false');
+            setAppliedExportDims(null);
+            setExportSizeError('');
           }
           if (stData.status === 'failed') {
             clearPersistedDirectorJob();
@@ -794,20 +824,22 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     setSubtitleStyle(nextCfg.style);
     setSubtitleFontStyle(nextCfg.fontStyle);
     setSubtitleFontSize(Math.max(20, Math.min(64, Math.round(nextCfg.fontSize))));
-    setSubtitlePositionY(Math.max(15, Math.min(92, Math.round(nextCfg.y))));
+    setSubtitlePositionY(Math.max(15, Math.min(82, Math.round(nextCfg.y))));
   };
 
   const applyDetectedVideoDuration = (dur: number, selectionId?: number) => {
     if (!Number.isFinite(dur) || dur <= 0) return;
     if (selectionId !== undefined && selectionId !== fileSelectionIdRef.current) return;
     setSourceDurationHintSec(dur);
-    if (userManuallyEditedDurationRef.current) return;
-    const autoPlan = computeAutoTargetDurationFromSource(dur);
-    setTargetDurationSec(autoPlan.targetDurationSec);
-    setTargetLength(autoPlan.targetLength);
-    setAutoMatchedDurationLabel(
-      `Auto: ${formatDurationMinSec(dur)} (${autoPlan.targetDurationSec}s)`
-    );
+    const plan = resolveUploadedVideoTargetPlan({
+      sourceDurationSec: dur,
+      currentTargetLength: targetLengthRef.current,
+      currentTargetDurationSec: targetDurationSecRef.current,
+      userManuallyEdited: userManuallyEditedDurationRef.current
+    });
+    setTargetDurationSec(plan.targetDurationSec);
+    setTargetLength(plan.targetLength);
+    setAutoMatchedDurationLabel(plan.badgeLabel);
   };
 
   const handleVideoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -820,7 +852,6 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
       URL.revokeObjectURL(videoPreviewUrlRef.current);
     }
     const selectionId = ++fileSelectionIdRef.current;
-    userManuallyEditedDurationRef.current = false;
 
     setSelectedVideoFile(file);
     const objUrl = URL.createObjectURL(file);
@@ -836,6 +867,9 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     setUploadPercent(0);
     setResult(null);
     setOutputVideoUrl('');
+    setBaseOutputVideoUrl('');
+    setExportSizeError('');
+    setAppliedExportDims(null);
     setStages(ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })));
     setLogs([]);
 
@@ -886,6 +920,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     setIsOverlayEditMode(false);
     setResult(null);
     setOutputVideoUrl('');
+    setBaseOutputVideoUrl('');
+    setExportSizeError('');
+    setAppliedExportDims(null);
+    setAppliedExportKey('original|pad|false');
     setRuntimeError('');
     setStages(ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })));
     setLogs([]);
@@ -902,6 +940,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     clearPersistedDirectorJob();
     setResult(null);
     setOutputVideoUrl('');
+    setBaseOutputVideoUrl('');
+    setExportSizeError('');
+    setAppliedExportDims(null);
+    setAppliedExportKey('original|pad|false');
     setRuntimeError('');
     setUploadProgressText('');
     setUploadPercent(0);
@@ -1085,6 +1127,9 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     setWorkerProgress(null);
     setResult(null);
     setOutputVideoUrl('');
+    setBaseOutputVideoUrl('');
+    setExportSizeError('');
+    setAppliedExportDims(null);
     setLogs([]);
     setUploadPercent(2);
     setUploadProgressText(
@@ -1234,17 +1279,112 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     }
   };
 
+  const extractDirectorVideoFilename = (url: string): string => {
+    const clean = (url || '').split('?')[0];
+    const parts = clean.split('/').filter(Boolean);
+    const last = parts[parts.length - 1] || '';
+    try {
+      return decodeURIComponent(last);
+    } catch {
+      return last;
+    }
+  };
+
+  const requestResizedExportVideo = async (
+    targetRatio: ResizeExportAspectRatio,
+    targetFit: FramingFitMode,
+    targetHD: boolean
+  ): Promise<string | null> => {
+    const masterUrl = baseOutputVideoUrl || outputVideoUrl;
+    if (!masterUrl) return null;
+    const desiredKey = `${targetRatio}|${targetFit}|${targetHD}`;
+    if (desiredKey === appliedExportKey && outputVideoUrl) {
+      return outputVideoUrl;
+    }
+    const filename = extractDirectorVideoFilename(masterUrl);
+    if (!filename) return masterUrl;
+
+    setExportSizeError('');
+    setIsExportingSize(true);
+    try {
+      const resp = await fetch('/api/original-recap/export-size', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getClientAuthHeaders()
+        },
+        body: JSON.stringify({
+          filename,
+          aspectRatio: targetRatio,
+          fitMode: targetFit,
+          outputHD: targetHD
+        })
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        outputVideoUrl?: string;
+        outW?: number;
+        outH?: number;
+        error?: string;
+      };
+      if (!resp.ok || !data?.ok || !data.outputVideoUrl) {
+        throw new Error(data?.error || 'Failed to resize video.');
+      }
+      setOutputVideoUrl(data.outputVideoUrl);
+      setAppliedExportKey(desiredKey);
+      setAppliedExportDims(
+        data.outW && data.outH ? { outW: data.outW, outH: data.outH } : null
+      );
+      return data.outputVideoUrl;
+    } catch (err) {
+      setExportSizeError(
+        err instanceof Error
+          ? err.message
+          : uiLang === 'my'
+            ? 'ဗီဒီယို Size ပြောင်းရာတွင် အမှားဖြစ်သွားပါသည်။'
+            : 'Failed to change video size.'
+      );
+      return null;
+    } finally {
+      setIsExportingSize(false);
+    }
+  };
+
+  const handleApplyExportSize = async () => {
+    if (isExportingSize || isDownloadingMp4) return;
+    playUiSound('tap');
+    await requestResizedExportVideo(exportAspectRatio, exportFitMode, exportOutputHD);
+  };
+
   const handleDownloadMp4 = async () => {
-    if (!outputVideoUrl || isDownloadingMp4) return;
+    if (!outputVideoUrl || isDownloadingMp4 || isExportingSize) return;
     playUiSound('tap');
     setMp4DownloadError('');
+    const desiredKey = `${exportAspectRatio}|${exportFitMode}|${exportOutputHD}`;
+    let downloadUrl = outputVideoUrl;
+    if (desiredKey !== appliedExportKey) {
+      const convertedUrl = await requestResizedExportVideo(
+        exportAspectRatio,
+        exportFitMode,
+        exportOutputHD
+      );
+      if (!convertedUrl) return;
+      downloadUrl = convertedUrl;
+    }
+
     setIsDownloadingMp4(true);
     setMp4DownloadPct(5);
     try {
+      const sizeSuffix =
+        exportAspectRatio !== 'original'
+          ? `_${exportAspectRatio.replace(':', 'x')}${exportOutputHD ? '_1080p' : ''}`
+          : exportOutputHD
+            ? '_1080p'
+            : '';
       const ok = await downloadVerifiedMp4File({
-        videoUrl: outputVideoUrl,
-        rawTitle: result?.title || selectedVideoFile?.name || 'pro_director_recap',
-        fallbackFilename: 'pro_director_recap',
+        videoUrl: downloadUrl,
+        rawTitle: `${result?.title || selectedVideoFile?.name || 'pro_director_recap'}${sizeSuffix}`,
+        fallbackFilename: `pro_director_recap${sizeSuffix}`,
         onProgress: (pct) => setMp4DownloadPct(pct)
       });
       if (!ok) {
@@ -1474,28 +1614,173 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                   </div>
                 )}
 
+                {outputVideoUrl && (
+                  <div
+                    data-testid="director-post-export-size-panel"
+                    className="space-y-2.5 rounded-xl border border-stone-200/80 dark:border-slate-800 bg-stone-50/70 dark:bg-[#111722] p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-stone-700 dark:text-slate-200">
+                        {uiLang === 'my'
+                          ? 'Video Size စိတ်ကြိုက်ပြောင်းပြီး Save ရန်'
+                          : 'Change Video Size Before Download'}
+                      </span>
+                      {appliedExportDims?.outW && appliedExportDims?.outH && (
+                        <span className="rounded-md bg-teal-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-teal-700 dark:text-teal-300">
+                          {appliedExportDims.outW}×{appliedExportDims.outH}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                      {POST_EXPORT_ASPECT_RATIO_OPTIONS.map((opt) => {
+                        const active = exportAspectRatio === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-testid={`director-export-ratio-${opt.id}`}
+                            disabled={isExportingSize || isDownloadingMp4}
+                            onClick={() => {
+                              playUiSound('select');
+                              setExportAspectRatio(opt.id);
+                            }}
+                            className={`min-h-[34px] rounded-lg border px-2 py-1 text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                              active
+                                ? 'border-amber-500 bg-amber-500 text-slate-950'
+                                : 'border-stone-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-stone-700 dark:text-slate-200 hover:border-amber-500/60'
+                            }`}
+                          >
+                            {opt.id === 'original'
+                              ? uiLang === 'my'
+                                ? 'မူရင်း'
+                                : 'Original'
+                              : opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {exportAspectRatio !== 'original' && (
+                          <div className="inline-flex rounded-lg border border-stone-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] p-0.5">
+                            {(
+                              [
+                                { id: 'pad', label: uiLang === 'my' ? 'Blur ဘောင်' : 'Blur Pad' },
+                                { id: 'crop', label: uiLang === 'my' ? 'အပြည့်ဖြတ်' : 'Crop Fill' }
+                              ] as { id: FramingFitMode; label: string }[]
+                            ).map((fm) => (
+                              <button
+                                key={fm.id}
+                                type="button"
+                                disabled={isExportingSize || isDownloadingMp4}
+                                onClick={() => {
+                                  playUiSound('select');
+                                  setExportFitMode(fm.id);
+                                }}
+                                className={`rounded-md px-2.5 py-1 text-[10px] font-bold transition-colors cursor-pointer ${
+                                  exportFitMode === fm.id
+                                    ? 'bg-amber-500 text-slate-950'
+                                    : 'text-stone-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {fm.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div className="inline-flex rounded-lg border border-stone-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] p-0.5">
+                          {(
+                            [
+                              { hd: false, label: '720p' },
+                              { hd: true, label: '1080p HD' }
+                            ] as const
+                          ).map((q) => (
+                            <button
+                              key={q.label}
+                              type="button"
+                              disabled={isExportingSize || isDownloadingMp4}
+                              onClick={() => {
+                                playUiSound('select');
+                                setExportOutputHD(q.hd);
+                              }}
+                              className={`rounded-md px-2.5 py-1 text-[10px] font-bold transition-colors cursor-pointer ${
+                                exportOutputHD === q.hd
+                                  ? 'bg-teal-500 text-slate-950'
+                                  : 'text-stone-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {q.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="director-apply-export-size-btn"
+                        disabled={
+                          isExportingSize ||
+                          isDownloadingMp4 ||
+                          `${exportAspectRatio}|${exportFitMode}|${exportOutputHD}` === appliedExportKey
+                        }
+                        onClick={handleApplyExportSize}
+                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-amber-500/70 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1 text-[11px] font-bold text-amber-800 dark:text-amber-200 transition-colors cursor-pointer disabled:opacity-45"
+                      >
+                        {isExportingSize ? (
+                          <Loader2 className="size-3 animate-spin" />
+                        ) : (
+                          <Check className="size-3" />
+                        )}
+                        <span>
+                          {isExportingSize
+                            ? uiLang === 'my'
+                              ? 'Size ပြောင်းနေသည်...'
+                              : 'Converting...'
+                            : `${exportAspectRatio}|${exportFitMode}|${exportOutputHD}` === appliedExportKey
+                              ? uiLang === 'my'
+                                ? 'အသင့်ဖြစ်ပါပြီ'
+                                : 'Ready'
+                              : uiLang === 'my'
+                                ? 'Size ပြောင်းမည်'
+                                : 'Apply Size'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {exportSizeError && (
+                      <p className="text-[11px] text-red-600 dark:text-red-400">{exportSizeError}</p>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2">
                   {outputVideoUrl && (
                     <button
                       type="button"
                       data-testid="director-download-mp4-btn"
                       onClick={handleDownloadMp4}
-                      disabled={isDownloadingMp4}
+                      disabled={isDownloadingMp4 || isExportingSize}
                       className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2 text-xs font-extrabold text-slate-950 transition-colors cursor-pointer disabled:opacity-70"
                     >
-                      {isDownloadingMp4 ? (
+                      {isDownloadingMp4 || isExportingSize ? (
                         <Loader2 className="size-3.5 animate-spin" />
                       ) : (
                         <Download className="size-3.5" />
                       )}
                       <span>
-                        {isDownloadingMp4
+                        {isExportingSize
                           ? uiLang === 'my'
-                            ? `MP4 Save နေသည်... ${mp4DownloadPct}%`
-                            : `Saving MP4... ${mp4DownloadPct}%`
-                          : uiLang === 'my'
-                            ? 'ဗီဒီယို Save မည် (MP4)'
-                            : 'Download MP4'}
+                            ? 'Size ပြောင်းနေသည်...'
+                            : 'Converting Size...'
+                          : isDownloadingMp4
+                            ? uiLang === 'my'
+                              ? `MP4 Save နေသည်... ${mp4DownloadPct}%`
+                              : `Saving MP4... ${mp4DownloadPct}%`
+                            : uiLang === 'my'
+                              ? `ဗီဒီယို Save မည် (${exportAspectRatio === 'original' ? 'MP4' : exportAspectRatio})`
+                              : `Download MP4${exportAspectRatio !== 'original' ? ` (${exportAspectRatio})` : ''}`}
                       </span>
                     </button>
                   )}
@@ -1903,20 +2188,49 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       <span className="mb-1.5 block text-[11px] font-semibold text-stone-600 dark:text-slate-300">
                         {uiLang === 'my' ? 'ဗီဒီယိုအရှည် (Target Length)' : 'Target Length'}
                       </span>
-                      <div className="grid grid-cols-3 gap-1 rounded-xl border border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] p-1">
+                      <div className="grid grid-cols-2 gap-1 rounded-xl border border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] p-1 sm:grid-cols-4">
                         {TARGET_LENGTHS.map((l) => {
                           const active = targetLength === l.id;
                           return (
                             <button
                               key={l.id}
                               type="button"
+                              data-testid={`director-target-length-${l.id.toLowerCase()}`}
                               disabled={isRunning}
                               onClick={() => {
                                 playUiSound('select');
                                 userManuallyEditedDurationRef.current = true;
                                 setTargetLength(l.id);
-                                setAutoMatchedDurationLabel('');
-                                setTargetDurationSec(l.defaultDurationSec);
+                                if (l.id === 'Original') {
+                                  if (sourceDurationHintSec > 0) {
+                                    const origSec = Math.max(
+                                      5,
+                                      Math.min(1800, Math.round(sourceDurationHintSec))
+                                    );
+                                    setTargetDurationSec(origSec);
+                                    setAutoMatchedDurationLabel(
+                                      `Original: ${formatDurationMinSec(origSec)} (${origSec}s)`
+                                    );
+                                  } else {
+                                    setAutoMatchedDurationLabel(
+                                      uiLang === 'my' ? 'မူရင်းအတိုင်း' : 'Auto: Original'
+                                    );
+                                  }
+                                } else {
+                                  const nextSec =
+                                    sourceDurationHintSec > 0
+                                      ? Math.min(
+                                          l.defaultDurationSec,
+                                          Math.max(5, Math.round(sourceDurationHintSec))
+                                        )
+                                      : l.defaultDurationSec;
+                                  setTargetDurationSec(nextSec);
+                                  setAutoMatchedDurationLabel(
+                                    sourceDurationHintSec > 0
+                                      ? `Video: ${formatDurationMinSec(sourceDurationHintSec)} → ${formatDurationMinSec(nextSec)}`
+                                      : ''
+                                  );
+                                }
                               }}
                               className={`min-h-[30px] rounded-lg px-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
                                 active
@@ -1924,7 +2238,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                                   : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
                               }`}
                             >
-                              {l.label}
+                              {uiLang === 'my' && l.labelMy ? l.labelMy : l.label}
                             </button>
                           );
                         })}
@@ -3296,8 +3610,8 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                         aria-label="Subtitle Vertical Position"
                         type="range"
                         min={15}
-                        max={92}
-                        value={subtitlePositionY}
+                        max={82}
+                        value={Math.min(82, subtitlePositionY)}
                         onChange={(e) => setSubtitlePositionY(Number(e.target.value))}
                         disabled={isRunning || !subtitlesEnabled}
                         className="w-full accent-amber-500"

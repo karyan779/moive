@@ -488,7 +488,10 @@ test('buildSubtitleTimeline, ASS and SRT generation strip technical timestamps',
   assert.equal(timeline.length, 1);
   assert.equal(timeline[0].text, 'စက်ဘီးဟောင်းကို စတင်ပြုပြင်ပါတယ်။');
   const ass = buildSubtitleAssText(timeline, 1280, 720, 'Burmese');
-  assert.ok(ass.includes('Dialogue: 0,0:00:00.00,0:00:04.50,Default,,0,0,0,,စက်ဘီးဟောင်းကို စတင်ပြုပြင်ပါတယ်။'));
+  assert.ok(ass.includes('Style: BoxBg,Arial,20,&H28000000,'), 'Expected default black rounded BoxBg style');
+  assert.ok(
+    ass.includes('Dialogue: 1,0:00:00.00,0:00:04.50,Default,,0,0,0,,{\\an5\\pos(640,533)\\q0}စက်ဘီးဟောင်းကို စတင်ပြုပြင်ပါတယ်။')
+  );
   const srt = buildSubtitleSrtText(timeline);
   assert.ok(srt.includes('00:00:00,000 --> 00:00:04,500'));
 });
@@ -1213,8 +1216,11 @@ test('Pro Director Flow merges all 10 Recap Studio voices, aspect/copyright filt
     fontSize: 44,
     positionY: 82
   });
+  assert.ok(styledAss.includes('Style: BoxBg,Arial,20,&H28000000,'));
   assert.ok(styledAss.includes('Style: Default,Noto Serif Myanmar,'));
-  assert.ok(styledAss.includes(',3,10,0,2,')); // BorderStyle=3 (box_black)
+  assert.ok(styledAss.includes(',1,2.1,0,5,'), 'Expected BorderStyle=1 + Alignment=5 on Default text layer');
+  assert.ok(styledAss.includes('Dialogue: 0,0:00:00.00,0:00:04.50,BoxBg,,0,0,0,,{\\an5\\pos(360,1050)\\p1}'));
+  assert.ok(styledAss.includes('Dialogue: 1,0:00:00.00,0:00:04.50,Default,,0,0,0,,{\\an5\\pos(360,1050)\\q0}'));
   assert.ok(styledAss.includes('PlayResX: 720'));
   assert.ok(styledAss.includes('PlayResY: 1280'));
 });
@@ -1435,7 +1441,8 @@ test('Pro Director Flow upgrades: Story Combos, 22 AI Voices, Subtitle Language 
     totalDurationSec: 18
   });
   assert.ok(movingWmAss.includes('\\move('), 'Expected moving watermark keyframes');
-  assert.ok(!movingWmAss.includes('Dialogue: 0,'), 'Expected no subtitle dialogue when subtitlesEnabled=false');
+  assert.ok(!movingWmAss.includes(',Default,,'), 'Expected no subtitle dialogue when subtitlesEnabled=false');
+  assert.ok(!movingWmAss.includes(',BoxBg,,'), 'Expected no subtitle box dialogue when subtitlesEnabled=false');
 
   // Stage 11 Subtitle Translation prompt
   const transPrompt = buildStage11SubtitleTranslatePrompt({

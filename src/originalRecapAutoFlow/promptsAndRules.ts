@@ -8,6 +8,7 @@ import {
   hexToAssBgr,
   resolveBrandGridCoords,
   buildTimedBlurEnableExpr,
+  buildAssRoundedBoxPath,
   sanitizeTimedTextForAss,
   splitCuesIntoShortPhrases,
   type AspectRatioMode,
@@ -46,7 +47,7 @@ export type ScriptStyle =
   | 'News'
   | 'Documentary';
 
-export type TargetLength = 'Short' | 'Medium' | 'Long' | string;
+export type TargetLength = 'Original' | 'Short' | 'Medium' | 'Long' | string;
 
 export interface OriginalRecapEditSettings {
   aspectRatio?: AspectRatioMode;
@@ -814,6 +815,93 @@ export function buildOriginalRecapVideoEditFilters(
   };
 }
 
+export type ResizeExportAspectRatio = AspectRatioMode | '3:4';
+
+export interface OriginalRecapResizeExportPlan {
+  outW: number;
+  outH: number;
+  filterComplex: string;
+  outputLabel: string;
+  aspectRatio: ResizeExportAspectRatio;
+  fitMode: FramingFitMode;
+  outputHD: boolean;
+  tag: string;
+}
+
+/**
+ * Builds a fast, clean single-pass FFmpeg filtergraph to re-export an already-finished
+ * Pro Director Flow MP4 into any desired Aspect Ratio (9:16, 16:9, 1:1, 4:5, 3:4, original),
+ * Fit Mode (blur pad vs full crop), and Resolution (720p vs 1080p HD) without re-running AI/TTS.
+ */
+export function buildOriginalRecapResizeExportPlan(params: {
+  srcW: number;
+  srcH: number;
+  aspectRatio: ResizeExportAspectRatio;
+  fitMode?: FramingFitMode;
+  outputHD?: boolean;
+}): OriginalRecapResizeExportPlan {
+  const safeSrcW = Math.max(2, Math.round(params.srcW || 1280));
+  const safeSrcH = Math.max(2, Math.round(params.srcH || 720));
+  const aspectRatio: ResizeExportAspectRatio = params.aspectRatio || 'original';
+  const fitMode: FramingFitMode = params.fitMode === 'crop' ? 'crop' : 'pad';
+  const outputHD = Boolean(params.outputHD);
+
+  const layout = computeAspectCanvasLayout(
+    safeSrcW,
+    safeSrcH,
+    aspectRatio === '3:4' ? 'original' : aspectRatio,
+    {
+      outputHD,
+      fitMode
+    }
+  );
+  let rawOutW = layout.outW;
+  let rawOutH = layout.outH;
+  if (aspectRatio === '3:4') {
+    rawOutW = outputHD ? 1080 : 720;
+    rawOutH = outputHD ? 1440 : 960;
+  } else if (aspectRatio === 'original' && outputHD) {
+    const shortEdge = Math.min(safeSrcW, safeSrcH);
+    if (shortEdge > 0 && shortEdge < 1080) {
+      const scale = 1080 / shortEdge;
+      rawOutW = Math.round(safeSrcW * scale);
+      rawOutH = Math.round(safeSrcH * scale);
+    }
+  }
+  const outW = Math.max(2, rawOutW - (rawOutW % 2));
+  const outH = Math.max(2, rawOutH - (rawOutH % 2));
+
+  let filterComplex: string;
+  if (aspectRatio === 'original' && outW === safeSrcW && outH === safeSrcH) {
+    filterComplex = `[0:v]setsar=1[vout]`;
+  } else if (aspectRatio === 'original') {
+    filterComplex = `[0:v]scale=${outW}:${outH}:flags=lanczos,setsar=1[vout]`;
+  } else if (fitMode === 'crop') {
+    filterComplex = `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1[vout]`;
+  } else {
+    filterComplex = [
+      `[0:v]split=2[vbg_in][vfg_in]`,
+      `[vbg_in]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:2,eq=brightness=-0.08:saturation=0.85[vbg_blur]`,
+      `[vfg_in]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[vfg_scaled]`,
+      `[vbg_blur][vfg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]`
+    ].join(';');
+  }
+
+  const ratioSlug = aspectRatio.replace(/[^a-zA-Z0-9]+/g, 'x');
+  const tag = `${ratioSlug}_${fitMode}_${outputHD ? '1080p' : '720p'}`;
+
+  return {
+    outW,
+    outH,
+    filterComplex,
+    outputLabel: '[vout]',
+    aspectRatio,
+    fitMode,
+    outputHD,
+    tag
+  };
+}
+
 export const INVALID_JSON_RETRY_PROMPT =
   'Return valid JSON only. Do not include Markdown, explanations, comments, or code fences.';
 
@@ -1053,8 +1141,8 @@ Rules:
 7. Do not put brackets, scene directions, or technical notes inside text.
 8. Do not repeat the same idea in consecutive sentences.
 9. Skip intros, logos, credits, black frames, and filler.
-10. Keep every sentence suitable for voiceover (~4.0 to 6.5 seconds long).
-11. Do NOT over-compress the recap — produce enough full sentences to meet ${params.minSentences}–${params.maxSentences} sentences and cover the target duration.
+10. Keep every sentence concise for voiceover (~3.8 to 5.0 seconds spoken; ~52–74 Burmese characters or ~11–16 English words).
+11. STRICT TARGET LENGTH BUDGET: Output between ${params.minSentences} and ${params.maxSentences} sentences TOTAL — NEVER exceed ${params.maxSentences} sentences — so the finished voiceover lands tightly on ${targetDurNote ? targetDurNote.trim() : params.targetLength} while covering the full beginning-to-end story arc.
 12. Return JSON only.`;
 }
 
@@ -1102,7 +1190,7 @@ Rules:
 3. Do not add new facts.
 4. Do not remove the main action.
 5. Keep the same visual anchor.
-6. Keep a similar speaking duration.
+6. Keep the rewritten sentence concise — equal or slightly shorter speaking duration than CURRENT SENTENCE (do NOT lengthen or expand it).
 7. Do not add timestamps.
 8. Do not add brackets or stage directions.
 9. Return JSON only.
@@ -1213,6 +1301,63 @@ export function computeAutoTargetDurationFromSource(sourceDurationSec: number): 
   };
 }
 
+/**
+ * Resolves Target Length & Duration when a user uploads a new source video:
+ * - Preserves the user's selected preset (e.g. Medium = 150s, Short = 60s, Long = 300s) when the
+ *   uploaded video is longer than the target, so a 10-minute movie on Medium stays a 2.5m recap.
+ * - Only clamps down to the source video's duration if the uploaded video is shorter than the target.
+ */
+export function resolveUploadedVideoTargetPlan(params: {
+  sourceDurationSec: number;
+  currentTargetLength: TargetLength;
+  currentTargetDurationSec: number;
+  userManuallyEdited?: boolean;
+}): {
+  targetDurationSec: number;
+  targetLength: TargetLength;
+  badgeLabel: string;
+} {
+  const safeSource = Math.max(5, Math.min(1800, Math.round(params.sourceDurationSec || 0)));
+  const norm = String(params.currentTargetLength || 'Medium').trim().toLowerCase();
+
+  // Dedicated "Original" mode always matches the uploaded video's exact duration
+  if (norm.includes('original')) {
+    return {
+      targetDurationSec: safeSource,
+      targetLength: 'Original',
+      badgeLabel: `Original: ${formatDurationMinSec(safeSource)} (${safeSource}s)`
+    };
+  }
+
+  const presetDefault = norm.includes('short')
+    ? 60
+    : norm.includes('long')
+      ? 300
+      : 150;
+  const desiredDur =
+    typeof params.currentTargetDurationSec === 'number' &&
+    Number.isFinite(params.currentTargetDurationSec) &&
+    params.currentTargetDurationSec >= 5
+      ? Math.round(params.currentTargetDurationSec)
+      : presetDefault;
+
+  if (safeSource < desiredDur) {
+    const clampedLength: TargetLength =
+      safeSource <= 75 ? 'Short' : safeSource <= 210 ? 'Medium' : 'Long';
+    return {
+      targetDurationSec: safeSource,
+      targetLength: params.userManuallyEdited ? params.currentTargetLength : clampedLength,
+      badgeLabel: `Video: ${formatDurationMinSec(safeSource)} (${safeSource}s)`
+    };
+  }
+
+  return {
+    targetDurationSec: desiredDur,
+    targetLength: params.currentTargetLength || 'Medium',
+    badgeLabel: `Video: ${formatDurationMinSec(safeSource)} → ${formatDurationMinSec(desiredDur)}`
+  };
+}
+
 export function resolveSentenceBounds(params: {
   targetLength: TargetLength;
   targetDurationSec?: number;
@@ -1224,7 +1369,9 @@ export function resolveSentenceBounds(params: {
   let defaultTargetDur = params.targetDurationSec;
   if (!defaultTargetDur || !Number.isFinite(defaultTargetDur) || defaultTargetDur <= 0) {
     const norm = (params.targetLength || '').trim().toLowerCase();
-    if (norm.includes('short') || norm === '1m') {
+    if (norm.includes('original')) {
+      defaultTargetDur = safeSource;
+    } else if (norm.includes('short') || norm === '1m') {
       defaultTargetDur = Math.min(safeSource, 60);
     } else if (norm.includes('long') || norm === '5m' || norm === '10m') {
       defaultTargetDur = Math.min(safeSource, 300);
@@ -1233,22 +1380,119 @@ export function resolveSentenceBounds(params: {
     }
   }
   const effectiveTarget = Math.max(5, Math.min(defaultTargetDur, Math.max(5, safeSource)));
-  // Real-world Edge Neural & Gemini (+8% pace) narration averages ~3.25s per spoken recap sentence
-  const idealCount = Math.max(2, Math.round(effectiveTarget / 3.25));
+  // Real-world Burmese/multilingual TTS narration averages ~4.5s per spoken recap sentence
+  const AVG_SPOKEN_SEC_PER_SENTENCE = 4.5;
+  const idealCount = Math.max(2, Math.round(effectiveTarget / AVG_SPOKEN_SEC_PER_SENTENCE));
   const minSentences =
     typeof params.minSentences === 'number' && params.minSentences >= 1
       ? Math.floor(params.minSentences)
-      : Math.max(2, Math.floor(idealCount * 0.88));
+      : Math.max(2, Math.floor(idealCount * 0.86));
   const maxSentences =
     typeof params.maxSentences === 'number' && params.maxSentences >= minSentences
       ? Math.floor(params.maxSentences)
-      : Math.max(minSentences + 4, Math.ceil(idealCount * 1.25));
+      : Math.max(minSentences + 2, Math.ceil(idealCount * 1.08));
 
   return {
     minSentences,
     maxSentences,
     targetDurationSec: Number(effectiveTarget.toFixed(2))
   };
+}
+
+/**
+ * Deterministically enforces the Target Length sentence & estimated duration budget.
+ * If the script exceeds `maxSentences` or `targetDurationSec * 1.12`, it selects a
+ * chronologically balanced subset across the full story arc — ALWAYS keeping the opening
+ * sentence (#1) and closing sentence (#last) — and re-indexes sequentially `1..N`.
+ */
+export function enforceTargetSentenceBudget(
+  sentences: GeneratedSentenceItem[],
+  bounds: { minSentences: number; maxSentences: number; targetDurationSec: number },
+  targetLanguage: string
+): {
+  sentences: GeneratedSentenceItem[];
+  trimmed: boolean;
+  estimatedSecBefore: number;
+  estimatedSecAfter: number;
+} {
+  const ordered = sentences.slice().sort((a, b) => a.index - b.index);
+  if (ordered.length === 0) {
+    return { sentences: [], trimmed: false, estimatedSecBefore: 0, estimatedSecAfter: 0 };
+  }
+
+  const perSentenceSec = ordered.map((s) => estimateSpeechDurationSec(s.text, targetLanguage));
+  const estBefore = Number(perSentenceSec.reduce((sum, d) => sum + d, 0).toFixed(2));
+  const maxAllowedDur = Math.max(8, bounds.targetDurationSec * 1.12);
+  const hardMaxCount = Math.max(2, bounds.maxSentences);
+
+  if (ordered.length <= hardMaxCount && estBefore <= maxAllowedDur) {
+    return {
+      sentences: ordered.map((s, idx) => ({ ...s, index: idx + 1 })),
+      trimmed: false,
+      estimatedSecBefore: estBefore,
+      estimatedSecAfter: estBefore
+    };
+  }
+
+  const avgSec = estBefore / Math.max(1, ordered.length);
+  const countCapFromDur = Math.max(2, Math.floor(maxAllowedDur / Math.max(2.5, avgSec)));
+  let keepCount = Math.max(2, Math.min(ordered.length, hardMaxCount, countCapFromDur));
+
+  const pickEvenly = (count: number): GeneratedSentenceItem[] => {
+    if (count >= ordered.length) return ordered.slice();
+    if (count <= 1) return [ordered[0]];
+    if (count === 2) return [ordered[0], ordered[ordered.length - 1]];
+    const pickedIndices = new Set<number>([0, ordered.length - 1]);
+    const innerSlots = count - 2;
+    const step = (ordered.length - 1) / (innerSlots + 1);
+    for (let k = 1; k <= innerSlots; k++) {
+      let idx = Math.round(k * step);
+      idx = Math.max(1, Math.min(ordered.length - 2, idx));
+      while (pickedIndices.has(idx) && idx < ordered.length - 2) idx++;
+      while (pickedIndices.has(idx) && idx > 1) idx--;
+      pickedIndices.add(idx);
+    }
+    return Array.from(pickedIndices)
+      .sort((a, b) => a - b)
+      .map((i) => ordered[i]);
+  };
+
+  let kept = pickEvenly(keepCount);
+  let estAfter = kept.reduce((sum, s) => sum + estimateSpeechDurationSec(s.text, targetLanguage), 0);
+  while (keepCount > 2 && estAfter > maxAllowedDur) {
+    keepCount--;
+    kept = pickEvenly(keepCount);
+    estAfter = kept.reduce((sum, s) => sum + estimateSpeechDurationSec(s.text, targetLanguage), 0);
+  }
+
+  return {
+    sentences: kept.map((s, idx) => ({ ...s, index: idx + 1 })),
+    trimmed: true,
+    estimatedSecBefore: estBefore,
+    estimatedSecAfter: Number(estAfter.toFixed(2))
+  };
+}
+
+/**
+ * Computes a gentle, uniform voiceover pace multiplier (1.0..1.22x) when the total
+ * synthesized voiceover duration still exceeds the user's Target Length by >8%.
+ * Keeps narration smooth and consistent while bringing the final video right onto Target Length.
+ */
+export function computeTargetDurationPaceFactor(
+  totalVoiceoverSec: number,
+  targetDurationSec: number
+): number {
+  if (
+    !Number.isFinite(totalVoiceoverSec) ||
+    !Number.isFinite(targetDurationSec) ||
+    totalVoiceoverSec <= 0 ||
+    targetDurationSec <= 0
+  ) {
+    return 1.0;
+  }
+  const ratio = totalVoiceoverSec / targetDurationSec;
+  if (ratio <= 1.08) return 1.0;
+  return Number(Math.min(1.22, ratio).toFixed(4));
 }
 
 export function splitSourceVideoIntoWindows(
@@ -2357,17 +2601,41 @@ Return STRICT JSON ONLY:
 }`;
 }
 
+export type SubtitleBoxMeasureFn = (
+  texts: string[],
+  pangoPx: number,
+  maxTextWidthPx: number,
+  pangoFontDesc: string
+) => Array<{ w: number; h: number }>;
+
 export interface OriginalRecapSubtitleStyleOptions {
   subtitlesEnabled?: boolean;
   fontStyle?: BurmeseFontStyle;
   style?: SubtitleStyleMode;
   fontSize?: number; // 20..64
-  positionY?: number; // 15..92 (% from top)
+  positionY?: number; // 15..92 (% from top, clamped to 82% to match Live Preview 1:1)
   boxColor?: string; // hex e.g. '#000000', '#B91C1C'
   textColor?: string; // hex e.g. '' or '#FFFFFF'
   watermarkText?: WatermarkTextConfig;
   timedTexts?: TimedTextOverlay[];
   totalDurationSec?: number;
+  measureBoxes?: SubtitleBoxMeasureFn;
+}
+
+/**
+ * Computes the exact vertical center pixel coordinate for ASS `{\an5\pos(x,y)}`
+ * matching `CanvasVideoEditor` live preview (`top: Math.min(y, 82)%; transform: translate(-50%, -50%)`).
+ * This guarantees subtitles placed over a Blur bar stay centered on the Blur bar in the rendered MP4.
+ */
+export function computeAlignedSubtitlePosY(
+  positionY: number | undefined,
+  safeH: number
+): number {
+  const rawPct =
+    typeof positionY === 'number' && Number.isFinite(positionY)
+      ? Math.max(12, Math.min(82, positionY))
+      : 74;
+  return Math.max(40, Math.min(safeH - 40, Math.round((rawPct / 100) * safeH)));
 }
 
 export function buildSubtitleAssText(
@@ -2393,16 +2661,22 @@ export function buildSubtitleAssText(
             ? 'zh'
             : 'en';
 
-  let fontName: string;
-  if (isMy && subtitleOptions?.fontStyle) {
-    fontName = resolveBurmeseFontMeta(subtitleOptions.fontStyle).assFontName;
-  } else {
-    const fontMeta = resolveSubtitleFontMeta(
-      isMy ? 'noto-myanmar' : 'default',
-      langCode
-    );
-    fontName = fontMeta?.assFontName || (isMy ? 'Noto Sans Myanmar' : 'DejaVu Sans');
-  }
+  const sampleCueText = (timeline || [])
+    .map((item) => (item?.text || '').trim())
+    .filter(Boolean)
+    .slice(0, 5)
+    .join(' ');
+  const fontMeta = isMy && subtitleOptions?.fontStyle
+    ? resolveBurmeseFontMeta(subtitleOptions.fontStyle)
+    : resolveSubtitleFontMeta(
+        isMy ? 'Yati_Round' : 'default',
+        langCode,
+        isMy ? '' : sampleCueText
+      );
+  const fontName = fontMeta?.assFontName || (isMy ? 'Padauk' : 'DejaVu Sans');
+  const fontBold = typeof fontMeta?.assBold === 'number' ? fontMeta.assBold : -1;
+  const pangoFontDesc = fontMeta?.pangoFontDesc || (isMy ? 'Padauk Bold' : 'DejaVu Sans Bold');
+  const pangoAssScale = fontMeta?.pangoAssScale || 0.70;
 
   const fontSize = computeAssSubtitleFontSize(
     typeof subtitleOptions?.fontSize === 'number' && Number.isFinite(subtitleOptions.fontSize)
@@ -2412,26 +2686,24 @@ export function buildSubtitleAssText(
     safeH
   );
 
-  const posYPct =
-    typeof subtitleOptions?.positionY === 'number' && Number.isFinite(subtitleOptions.positionY)
-      ? Math.max(15, Math.min(92, subtitleOptions.positionY))
-      : 93.5;
-  const marginV =
-    typeof subtitleOptions?.positionY === 'number'
-      ? Math.max(20, Math.round(((100 - posYPct) / 100) * safeH))
-      : Math.max(32, Math.round(safeH * 0.065));
   const marginH = Math.max(24, Math.round(safeW * 0.06));
-  const isBoxStyle = subtitleOptions?.style === 'box_black';
-  const borderStyle = isBoxStyle ? 3 : 1;
-  const outlineWidth = isBoxStyle ? 10 : 3;
-  const shadowDepth = isBoxStyle ? 0 : 1;
-  const customBoxAss = isBoxStyle
-    ? hexToAssBgr(subtitleOptions?.boxColor || '#000000', '28') || '&H28000000'
-    : '&H00121212';
+  const posX = Math.round(safeW / 2);
+  const posY = computeAlignedSubtitlePosY(subtitleOptions?.positionY, safeH);
+
+  // Default to black rounded box (`box_black` with #000000) unless explicitly set to `outline_black`
+  const isBoxStyle = subtitleOptions?.style !== 'outline_black';
+  const customBoxAss =
+    hexToAssBgr(subtitleOptions?.boxColor || '#000000', '28') || '&H28000000';
   const customTextAss = hexToAssBgr(subtitleOptions?.textColor || '', '00');
   const primaryColour = customTextAss || (isBoxStyle ? '&H0047E0FD' : '&H00FFFFFF');
-  const outlineColour = isBoxStyle ? customBoxAss : '&H00121212';
-  const backColour = isBoxStyle ? customBoxAss : '&H80000000';
+  // Use BorderStyle=1 on Default for both modes; Box mode draws a smooth rounded pill on Layer 0 (BoxBg)
+  const borderStyle = 1;
+  const outlineWidth = isBoxStyle
+    ? Math.max(1.5, Number((fontSize * 0.04).toFixed(1)))
+    : 3;
+  const shadowDepth = isBoxStyle ? 0 : 1;
+  const outlineColour = isBoxStyle ? '&H00000000' : '&H00121212';
+  const backColour = '&H64000000';
 
   const scaleFactor = safeW / 540;
   const wmCfg = subtitleOptions?.watermarkText;
@@ -2455,7 +2727,8 @@ export function buildSubtitleAssText(
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Default,${fontName},${fontSize},${primaryColour},&H000000FF,${outlineColour},${backColour},-1,0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},2,${marginH},${marginH},${marginV},1`,
+    `Style: BoxBg,Arial,20,${customBoxAss},&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1`,
+    `Style: Default,${fontName},${fontSize},${primaryColour},&H000000FF,${outlineColour},${backColour},${fontBold},0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},5,${marginH},${marginH},12,1`,
     `Style: Watermark,DejaVu Sans,${wmSizePx},${wmPrimary},&H000000FF,${wmOutline},&H64000000,-1,0,0,0,100,100,0,0,1,2,1,5,12,12,12,1`,
     `Style: TimedText,${fontName},${Math.max(18, Math.round(safeH * 0.036))},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,5,12,12,12,1`,
     '',
@@ -2478,6 +2751,8 @@ export function buildSubtitleAssText(
     const shortAssTimeline = splitSubtitleTimelineItems(timeline, assMaxChars, {
       maxVisualChars
     });
+
+    const preparedCues: Array<{ startStr: string; endStr: string; escapedText: string; rawText: string }> = [];
     let lastEndCs = -10;
     for (const item of shortAssTimeline) {
       let startCs = Math.max(0, Math.round(item.startSec * 100));
@@ -2493,9 +2768,63 @@ export function buildSubtitleAssText(
         .replace(/\\/g, '\\\\')
         .replace(/\{/g, '(')
         .replace(/\}/g, ')')
-        .replace(/\r?\n/g, ' ');
+        .replace(/\r?\n/g, ' ')
+        .trim();
+      if (!escapedText) continue;
+      preparedCues.push({
+        startStr: formatAssTime(startCs / 100),
+        endStr: formatAssTime(endCs / 100),
+        escapedText,
+        rawText: item.text.replace(/\r?\n/g, ' ').replace(/[{}]/g, '').trim()
+      });
+    }
+
+    const maxTextWidthPx = Math.max(140, safeW - marginH * 2);
+    const pangoPx = Math.max(12, Math.round(fontSize * pangoAssScale));
+    let measuredBoxes: Array<{ w: number; h: number }> = [];
+    if (isBoxStyle && preparedCues.length > 0) {
+      if (typeof subtitleOptions?.measureBoxes === 'function') {
+        try {
+          measuredBoxes = subtitleOptions.measureBoxes(
+            preparedCues.map((c) => c.rawText),
+            pangoPx,
+            maxTextWidthPx,
+            pangoFontDesc
+          );
+        } catch {
+          measuredBoxes = [];
+        }
+      }
+      if (measuredBoxes.length !== preparedCues.length) {
+        measuredBoxes = preparedCues.map((c) => {
+          const visChars = countVisualSubtitleChars(c.rawText);
+          const estW = Math.min(
+            maxTextWidthPx,
+            Math.max(56, Math.round(visChars * pangoPx * 0.60))
+          );
+          const estH = Math.max(pangoPx + 6, Math.round(pangoPx * 1.40));
+          return { w: estW, h: estH };
+        });
+      }
+    }
+
+    // Sleek, tight padding and smooth rounded corners (eliminates oversized square box wings)
+    const padX = Math.max(16, Math.round(fontSize * 0.42));
+    const padY = Math.max(9, Math.round(fontSize * 0.20));
+
+    for (let idx = 0; idx < preparedCues.length; idx++) {
+      const cue = preparedCues[idx];
+      if (isBoxStyle && measuredBoxes[idx]) {
+        const boxW = Math.min(Math.round(safeW * 0.94), measuredBoxes[idx].w + padX * 2);
+        const boxH = Math.max(Math.round(fontSize * 1.12), measuredBoxes[idx].h + padY * 2);
+        const radius = Math.min(Math.floor(boxH / 2), Math.max(12, Math.round(fontSize * 0.34)));
+        const pillPath = buildAssRoundedBoxPath(boxW, boxH, radius);
+        events.push(
+          `Dialogue: 0,${cue.startStr},${cue.endStr},BoxBg,,0,0,0,,{\\an5\\pos(${posX},${posY})\\p1}${pillPath}{\\p0}`
+        );
+      }
       events.push(
-        `Dialogue: 0,${formatAssTime(startCs / 100)},${formatAssTime(endCs / 100)},Default,,0,0,0,,${escapedText}`
+        `Dialogue: 1,${cue.startStr},${cue.endStr},Default,,0,0,0,,{\\an5\\pos(${posX},${posY})\\q0}${cue.escapedText}`
       );
     }
   }
