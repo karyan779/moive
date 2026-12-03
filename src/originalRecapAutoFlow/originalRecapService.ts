@@ -28,6 +28,7 @@ import {
   mergeChronologicalBeatLogs,
   formatObservedBeatLogsText,
   sanitizeSpokenSentenceText,
+  sanitizeSeriesContinuityContext,
   validateGeneratedSentences,
   validateSceneMatchCandidate,
   normalizeAiSceneMatchCandidate,
@@ -1422,12 +1423,14 @@ export async function generateOriginalRecap(
     // STEP 4: Generate a Master Story Blueprint
     // ------------------------------------------------------------------------
     updateStage(4, 'running', 'Synthesizing Master Story Blueprint...');
+    const effectiveSeriesContinuity = sanitizeSeriesContinuityContext(input.seriesContinuity);
     const stage2Prompt = buildStage2MasterArchitectPrompt({
       category: input.category,
       customCategory: input.customCategory,
       sourceDurationSec: probe.durationSec,
       targetLanguage: input.targetLanguage,
-      observedBeatLogs: observedBeatLogsText
+      observedBeatLogs: observedBeatLogsText,
+      seriesContinuity: effectiveSeriesContinuity
     });
 
     const blueprint = await callJsonWithRetry<MasterStoryBlueprint>({
@@ -1477,7 +1480,8 @@ export async function generateOriginalRecap(
       targetLanguage: input.targetLanguage,
       sourceDurationSec: probe.durationSec,
       masterSummary: blueprint.masterSummary,
-      chronologicalVisualBeats: observedBeatLogsText
+      chronologicalVisualBeats: observedBeatLogsText,
+      seriesContinuity: effectiveSeriesContinuity
     });
 
     const rawScript = await callJsonWithRetry<{ sentences: unknown[] }>({
@@ -1569,7 +1573,8 @@ Rewrite a tighter, punchier chronological recap covering the full beginning-to-e
         targetLanguage: input.targetLanguage,
         masterSummary: blueprint.masterSummary,
         visualHint: s.visualHint,
-        currentSentence: s.text
+        currentSentence: s.text,
+        seriesContinuity: effectiveSeriesContinuity
       });
 
       try {

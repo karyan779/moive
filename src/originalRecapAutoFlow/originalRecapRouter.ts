@@ -16,10 +16,12 @@ import {
   buildSubtitleTimeline,
   buildOriginalRecapResizeExportPlan,
   resolveOriginalRecapVoiceSpec,
+  sanitizeSeriesContinuityContext,
   type FlowStageStatus,
   type OriginalRecapInput,
   type OriginalRecapResult,
   type ResizeExportAspectRatio,
+  type SeriesContinuityContext,
   type VoiceoverTimelineItem
 } from './promptsAndRules.ts';
 import {
@@ -588,7 +590,8 @@ export function createOriginalRecapRouter(
       sfxInput: typeof body.sfxInput === 'string' ? body.sfxInput.trim() : undefined,
       sfxDelayMs: typeof body.sfxDelayMs === 'number' ? body.sfxDelayMs : 0,
       aiModel: typeof body.aiModel === 'string' && body.aiModel.trim() ? body.aiModel.trim() : 'auto',
-      editSettings: body.editSettings && typeof body.editSettings === 'object' ? body.editSettings : undefined
+      editSettings: body.editSettings && typeof body.editSettings === 'object' ? body.editSettings : undefined,
+      seriesContinuity: sanitizeSeriesContinuityContext(body.seriesContinuity)
     };
 
     const { allowAdminPool } = resolveAdminPoolAccess(req);
@@ -619,7 +622,7 @@ export function createOriginalRecapRouter(
       updatedAt: Date.now(),
       stages: ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })),
       logs: [
-        `[${new Date().toISOString()}] Started Pro Director Flow (${jobId}) · Mode: ${allowAdminPool ? 'Admin Pool Auto-Rotate' : billingMode === 'credit' ? 'Credit Mode' : 'Own Key'}${r2ObjectKey ? ' · Cloudflare R2' : ''}${useWorkers ? ' · Workers Enabled' : ''}`
+        `[${new Date().toISOString()}] Started Pro Director Flow (${jobId}) · Mode: ${allowAdminPool ? 'Admin Pool Auto-Rotate' : billingMode === 'credit' ? 'Credit Mode' : 'Own Key'}${r2ObjectKey ? ' · Cloudflare R2' : ''}${useWorkers ? ' · Workers Enabled' : ''}${input.seriesContinuity ? ` · Series Part ${input.seriesContinuity.partNumber} Continuity` : ''}`
       ],
       workerProgress: null,
       useWorkers,
@@ -732,6 +735,7 @@ export function createOriginalRecapRouter(
             subtitleLanguage: input.subtitleLanguage,
             editSettings: input.editSettings
           },
+          seriesContinuity: input.seriesContinuity,
           workerConfig: mergedWorkerConfig,
           aiModel: input.aiModel,
           userGeminiApiKey,
@@ -1247,6 +1251,7 @@ export function createOriginalRecapRouter(
       voiceId?: string;
       audioConfig?: WorkerAudioConfig;
       renderConfig?: WorkerRenderConfig;
+      seriesContinuity?: SeriesContinuityContext;
       workerConfig?: Partial<WorkerConfig>;
       aiModel?: string;
       userGeminiApiKey?: string;
@@ -1336,6 +1341,7 @@ export function createOriginalRecapRouter(
         ...(body.renderConfig || {}),
         autoRenderWorkers: body.renderConfig?.autoRenderWorkers ?? options.autoRenderWorkers
       },
+      seriesContinuity: sanitizeSeriesContinuityContext(body.seriesContinuity),
       workerConfig: body.workerConfig,
       aiModel: body.aiModel || 'auto',
       userGeminiApiKey,

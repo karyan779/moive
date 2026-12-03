@@ -28,7 +28,9 @@ import {
   Clock,
   Cpu,
   Minus,
-  Plus
+  Plus,
+  Link2,
+  ArrowRight
 } from 'lucide-react';
 import {
   ORIGINAL_RECAP_FLOW_STAGES,
@@ -43,6 +45,8 @@ import {
   resolveUploadedVideoTargetPlan,
   formatDurationMinSec,
   resolveOriginalRecapVoiceSpec,
+  buildSeriesContinuityFromCompletedResult,
+  sanitizeSeriesContinuityContext,
   type OriginalRecapCategory,
   type NarrationTone,
   type ScriptStyle,
@@ -50,7 +54,8 @@ import {
   type FlowStageStatus,
   type OriginalRecapResult,
   type OriginalRecapEditSettings,
-  type ResizeExportAspectRatio
+  type ResizeExportAspectRatio,
+  type SeriesContinuityContext
 } from '../originalRecapAutoFlow/promptsAndRules';
 import { extractLocalVideoDurationSec } from '../originalRecapAutoFlow/videoDurationParser';
 import {
@@ -291,6 +296,30 @@ function savePersistedWorkerConfig(cfg: AdjustableWorkerPoolConfig): void {
   } catch {}
 }
 
+const DIRECTOR_SERIES_CONTINUITY_KEY = 'ttak_pro_director_series_continuity_v1';
+const DIRECTOR_LAST_COMPLETED_PART_KEY = 'ttak_pro_director_last_completed_part_v1';
+
+function loadPersistedSeriesContext(storageKey: string): SeriesContinuityContext | null {
+  try {
+    const raw = typeof window !== 'undefined' ? localStorage.getItem(storageKey) : null;
+    if (!raw) return null;
+    return sanitizeSeriesContinuityContext(JSON.parse(raw)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedSeriesContext(storageKey: string, ctx: SeriesContinuityContext | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (!ctx) {
+      localStorage.removeItem(storageKey);
+    } else {
+      localStorage.setItem(storageKey, JSON.stringify(ctx));
+    }
+  } catch {}
+}
+
 const WORKER_CONTROL_ITEMS: ReadonlyArray<{
   key: keyof AdjustableWorkerPoolConfig;
   labelEn: string;
@@ -468,6 +497,18 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const [mp4DownloadPct, setMp4DownloadPct] = useState<number>(0);
   const [mp4DownloadError, setMp4DownloadError] = useState<string>('');
   const [canUseAdminPool, setCanUseAdminPool] = useState<boolean | null>(null);
+  const [seriesContinuity, setSeriesContinuity] = useState<SeriesContinuityContext | null>(() =>
+    loadPersistedSeriesContext(DIRECTOR_SERIES_CONTINUITY_KEY)
+  );
+  const [lastCompletedContinuity, setLastCompletedContinuity] =
+    useState<SeriesContinuityContext | null>(() =>
+      loadPersistedSeriesContext(DIRECTOR_LAST_COMPLETED_PART_KEY)
+    );
+  const [seriesDetailsOpen, setSeriesDetailsOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    savePersistedSeriesContext(DIRECTOR_SERIES_CONTINUITY_KEY, seriesContinuity);
+  }, [seriesContinuity]);
 
   useEffect(() => {
     let active = true;
@@ -494,6 +535,20 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const targetDurationSecRef = useRef<number>(targetDurationSec);
   targetLengthRef.current = targetLength;
   targetDurationSecRef.current = targetDurationSec;
+  const seriesContinuityRef = useRef<SeriesContinuityContext | null>(seriesContinuity);
+  seriesContinuityRef.current = seriesContinuity;
+  const latestStoryMetaRef = useRef({
+    category,
+    narrationTone,
+    scriptStyle,
+    voiceId
+  });
+  latestStoryMetaRef.current = {
+    category,
+    narrationTone,
+    scriptStyle,
+    voiceId
+  };
   const userCustomizedSubtitleLangRef = useRef<boolean>(false);
   const runStartedAtRef = useRef<number>(Date.now());
   const activeJobIdRef = useRef<string>('');
@@ -594,6 +649,23 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
             clearPersistedDirectorJob();
             setStages(ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })));
           } else {
+            if (stData.result && stData.result.sentences && stData.result.sentences.length > 0) {
+              const activeCtx = seriesContinuityRef.current;
+              const completedPartNum = activeCtx ? activeCtx.partNumber : 1;
+              const storyMeta = latestStoryMetaRef.current;
+              const nextPartSnap = buildSeriesContinuityFromCompletedResult({
+                result: stData.result,
+                completedPartNumber: completedPartNum,
+                previousContext: activeCtx || undefined,
+                category: storyMeta.category,
+                narrationTone: storyMeta.narrationTone,
+                scriptStyle: storyMeta.scriptStyle,
+                voiceId: storyMeta.voiceId,
+                characterGlossary: activeCtx?.characterGlossary
+              });
+              setLastCompletedContinuity(nextPartSnap);
+              savePersistedSeriesContext(DIRECTOR_LAST_COMPLETED_PART_KEY, nextPartSnap);
+            }
             savePersistedDirectorJob({
               jobId,
               startedAt: meta?.startedAt || runStartedAtRef.current,
@@ -951,6 +1023,77 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     setStages(ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })));
   };
 
+  const applySeriesContinuitySnapshot = (
+    nextCtx: SeriesContinuityContext,
+    clearVideoForNextPart: boolean
+  ) => {
+    playUiSound('toggleOn');
+    setSeriesContinuity(nextCtx);
+    setSeriesDetailsOpen(false);
+    if (nextCtx.lockedCategory) setCategory(nextCtx.lockedCategory);
+    if (nextCtx.lockedNarrationTone) setNarrationTone(nextCtx.lockedNarrationTone);
+    if (nextCtx.lockedScriptStyle) setScriptStyle(nextCtx.lockedScriptStyle);
+    if (nextCtx.lockedVoiceId) setVoiceId(nextCtx.lockedVoiceId);
+    setActiveSettingsTab('story');
+
+    if (clearVideoForNextPart) {
+      activeJobIdRef.current = '';
+      setIsPaused(false);
+      setWorkerProgress(null);
+      clearPersistedDirectorJob();
+      if (videoPreviewUrlRef.current) {
+        URL.revokeObjectURL(videoPreviewUrlRef.current);
+        videoPreviewUrlRef.current = '';
+      }
+      setSelectedVideoFile(null);
+      setVideoPreviewUrl('');
+      setSourceDurationHintSec(0);
+      setAutoMatchedDurationLabel('');
+      setUploadProgressText('');
+      setUploadPercent(0);
+      setIsOverlayEditMode(false);
+      setResult(null);
+      setOutputVideoUrl('');
+      setBaseOutputVideoUrl('');
+      setExportSizeError('');
+      setAppliedExportDims(null);
+      setAppliedExportKey('original|pad|false');
+      setRuntimeError('');
+      setStages(ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })));
+      setLogs([]);
+      if (videoInputRef.current) {
+        videoInputRef.current.value = '';
+      }
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+  };
+
+  const handleContinueNextPartFromResult = () => {
+    if (!result) return;
+    const completedPartNum = seriesContinuity ? seriesContinuity.partNumber : 1;
+    const nextCtx = buildSeriesContinuityFromCompletedResult({
+      result,
+      completedPartNumber: completedPartNum,
+      previousContext: seriesContinuity || undefined,
+      category,
+      narrationTone,
+      scriptStyle,
+      voiceId,
+      characterGlossary: seriesContinuity?.characterGlossary
+    });
+    setLastCompletedContinuity(nextCtx);
+    savePersistedSeriesContext(DIRECTOR_LAST_COMPLETED_PART_KEY, nextCtx);
+    applySeriesContinuitySnapshot(nextCtx, true);
+  };
+
+  const handleResetSeriesToPart1 = () => {
+    playUiSound('tap');
+    setSeriesContinuity(null);
+    setSeriesDetailsOpen(false);
+  };
+
   const handlePreviewVoice = async () => {
     playUiSound('tap');
     setVoicePreviewError('');
@@ -1230,7 +1373,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
           bgmInput,
           sfxInput,
           sfxDelayMs,
-          editSettings
+          editSettings,
+          ...(seriesContinuity
+            ? { seriesContinuity: sanitizeSeriesContinuityContext(seriesContinuity) }
+            : {})
         })
       });
 
@@ -1816,6 +1962,21 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       </span>
                     </button>
                   )}
+                  {result.sentences.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="director-continue-next-part-btn"
+                      onClick={handleContinueNextPartFromResult}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-teal-500/50 bg-teal-500/10 hover:bg-teal-500/20 px-3.5 py-2 text-xs font-bold text-teal-700 dark:text-teal-300 transition-colors cursor-pointer"
+                    >
+                      <ArrowRight className="size-3.5" />
+                      <span>
+                        {uiLang === 'my'
+                          ? `Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} ဆက်လုပ်မည်`
+                          : `Continue Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1}`}
+                      </span>
+                    </button>
+                  )}
                 </div>
 
                 {mp4DownloadError && (
@@ -2017,6 +2178,260 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
               {/* TAB 1: STORY & VOICE PARAMETERS (All sleek dark custom dropdowns — ZERO white select boxes) */}
               {activeSettingsTab === 'story' && (
                 <div className="space-y-3.5" data-testid="director-panel-story">
+                  {/* Series / Multi-Part Continuity Control (Part 1 -> Part 2 -> Part 3...) */}
+                  <div
+                    data-testid="director-series-continuity-box"
+                    className="space-y-2.5 rounded-xl border border-stone-200/90 dark:border-slate-800 bg-stone-50/80 dark:bg-[#111722] p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <Link2 className="size-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                          <span className="text-[11px] font-bold text-stone-800 dark:text-slate-100">
+                            {uiLang === 'my'
+                              ? 'အပိုင်းဆက် ချိတ်ဆက်မှု (Part 1 → Part 2)'
+                              : 'Series Continuity (Part 1 → Part 2)'}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[10.5px] text-stone-500 dark:text-slate-400">
+                          {seriesContinuity
+                            ? uiLang === 'my'
+                              ? `Part ${seriesContinuity.partNumber} အဆက် · Part ${seriesContinuity.partNumber - 1} စကားပြောဟန် + ဇာတ်ကောင်အမည် ချိတ်ဆက်ပြီး`
+                              : `Part ${seriesContinuity.partNumber} · Locked to Part ${seriesContinuity.partNumber - 1} voice phrasing & character names`
+                            : uiLang === 'my'
+                              ? 'Part 1 (ဗီဒီယိုအသစ်) · Part 2 ဆက်လုပ်ချိန် စကားအသုံးအနှုန်း တစ်ထပ်တည်းတူစေမည်'
+                              : 'Standalone / Part 1 · Carry exact narrator phrasing & names into Part 2+'}
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1 rounded-lg border border-stone-200 dark:border-slate-700/80 bg-white dark:bg-[#0D111A] p-0.5 shrink-0">
+                        <button
+                          type="button"
+                          data-testid="director-series-mode-part1"
+                          disabled={isRunning}
+                          onClick={handleResetSeriesToPart1}
+                          className={`min-h-[30px] rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
+                            !seriesContinuity
+                              ? 'bg-amber-500 text-slate-950 font-bold'
+                              : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {uiLang === 'my' ? 'Part 1 အသစ်' : 'Part 1'}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="director-series-mode-continue"
+                          disabled={isRunning}
+                          onClick={() => {
+                            if (seriesContinuity) return;
+                            if (lastCompletedContinuity) {
+                              applySeriesContinuitySnapshot(lastCompletedContinuity, false);
+                            } else {
+                              playUiSound('select');
+                              setSeriesContinuity({
+                                partNumber: 2,
+                                seriesTitle: '',
+                                previousPartSummary: '',
+                                characterGlossary: ''
+                              });
+                              setSeriesDetailsOpen(true);
+                            }
+                          }}
+                          className={`min-h-[30px] rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
+                            seriesContinuity
+                              ? 'bg-teal-600 text-white font-bold'
+                              : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {uiLang === 'my'
+                            ? `Part ${seriesContinuity ? seriesContinuity.partNumber : lastCompletedContinuity ? lastCompletedContinuity.partNumber : 2} အဆက်`
+                            : `Part ${seriesContinuity ? seriesContinuity.partNumber : lastCompletedContinuity ? lastCompletedContinuity.partNumber : 2}+`}
+                        </button>
+                      </div>
+                    </div>
+
+                    {!seriesContinuity && lastCompletedContinuity && (
+                      <button
+                        type="button"
+                        data-testid="director-restore-last-part-btn"
+                        disabled={isRunning}
+                        onClick={() => applySeriesContinuitySnapshot(lastCompletedContinuity, false)}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-teal-500/35 bg-teal-500/5 hover:bg-teal-500/10 px-2.5 py-1.5 text-left text-[11px] font-medium text-teal-700 dark:text-teal-300 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <span className="truncate">
+                          {uiLang === 'my'
+                            ? `နောက်ဆုံးပြီးခဲ့တဲ့ "${lastCompletedContinuity.seriesTitle || 'Recap'}" (Part ${lastCompletedContinuity.partNumber - 1}) မှ Part ${lastCompletedContinuity.partNumber} ဆက်မည်`
+                            : `Link with last completed "${lastCompletedContinuity.seriesTitle || 'Recap'}" (Part ${lastCompletedContinuity.partNumber - 1}) → Part ${lastCompletedContinuity.partNumber}`}
+                        </span>
+                        <ArrowRight className="size-3.5 shrink-0" />
+                      </button>
+                    )}
+
+                    {seriesContinuity && (
+                      <div className="space-y-2 border-t border-stone-200/80 dark:border-slate-800/90 pt-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-semibold text-stone-600 dark:text-slate-300 whitespace-nowrap">
+                              {uiLang === 'my' ? 'အပိုင်းနံပါတ်:' : 'Part #:'}
+                            </span>
+                            <div className="inline-flex items-center rounded-lg border border-stone-200 dark:border-slate-700 bg-white dark:bg-[#0D111A]">
+                              <button
+                                type="button"
+                                aria-label="Decrease part number"
+                                disabled={isRunning || seriesContinuity.partNumber <= 2}
+                                onClick={() =>
+                                  setSeriesContinuity((prev) =>
+                                    prev
+                                      ? { ...prev, partNumber: Math.max(2, prev.partNumber - 1) }
+                                      : prev
+                                  )
+                                }
+                                className="px-2 py-1 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white disabled:opacity-35 cursor-pointer"
+                              >
+                                <Minus className="size-3" />
+                              </button>
+                              <span
+                                data-testid="director-series-part-number"
+                                className="px-2 font-mono text-[11px] font-bold tabular-nums text-teal-700 dark:text-teal-300"
+                              >
+                                Part {seriesContinuity.partNumber}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="Increase part number"
+                                disabled={isRunning || seriesContinuity.partNumber >= 99}
+                                onClick={() =>
+                                  setSeriesContinuity((prev) =>
+                                    prev
+                                      ? { ...prev, partNumber: Math.min(99, prev.partNumber + 1) }
+                                      : prev
+                                  )
+                                }
+                                className="px-2 py-1 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white disabled:opacity-35 cursor-pointer"
+                              >
+                                <Plus className="size-3" />
+                              </button>
+                            </div>
+                            {seriesContinuity.seriesTitle && (
+                              <span className="truncate text-stone-500 dark:text-slate-400">
+                                · {seriesContinuity.seriesTitle}
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setSeriesDetailsOpen((v) => !v)}
+                            className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap cursor-pointer"
+                          >
+                            {seriesDetailsOpen
+                              ? uiLang === 'my'
+                                ? 'အသေးစိတ်ပိတ်မည်'
+                                : 'Hide details'
+                              : uiLang === 'my'
+                                ? 'Part 1 မှတ်စုပြင်မည်'
+                                : 'Edit Part 1 notes'}
+                          </button>
+                        </div>
+
+                        {seriesContinuity.previousPartTailLines &&
+                          seriesContinuity.previousPartTailLines.length > 0 && (
+                            <p className="line-clamp-2 text-[10.5px] leading-relaxed text-stone-600 dark:text-slate-400">
+                              <span className="font-semibold text-stone-700 dark:text-slate-300">
+                                {uiLang === 'my'
+                                  ? `Part ${seriesContinuity.partNumber - 1} နောက်ဆုံးစာကြောင်း: `
+                                  : `Part ${seriesContinuity.partNumber - 1} ending: `}
+                              </span>
+                              “{seriesContinuity.previousPartTailLines[seriesContinuity.previousPartTailLines.length - 1]}”
+                            </p>
+                          )}
+
+                        <div>
+                          <label
+                            htmlFor="orig-series-glossary-input"
+                            className="mb-1 block text-[10.5px] font-semibold text-stone-600 dark:text-slate-300"
+                          >
+                            {uiLang === 'my'
+                              ? 'ဇာတ်ကောင်အမည် / အခေါ်အဝေါ် Lock (Optional)'
+                              : 'Character Names & Terms Lock (Optional)'}
+                          </label>
+                          <input
+                            id="orig-series-glossary-input"
+                            data-testid="director-series-glossary-input"
+                            type="text"
+                            disabled={isRunning}
+                            value={seriesContinuity.characterGlossary || ''}
+                            onChange={(e) =>
+                              setSeriesContinuity((prev) =>
+                                prev ? { ...prev, characterGlossary: e.target.value } : prev
+                              )
+                            }
+                            placeholder={
+                              uiLang === 'my'
+                                ? 'ဥပမာ - လီမင် = မင်းသား၊ ဦးလေး = သူဌေး၊ မမ = အစ်မ'
+                                : 'e.g., Li Ming = hero, Uncle Chen = boss'
+                            }
+                            className="min-h-[36px] w-full rounded-lg border border-stone-200 dark:border-slate-700/80 bg-white dark:bg-[#0D111A] px-2.5 py-1.5 text-xs text-stone-900 dark:text-slate-100 placeholder:text-stone-400 focus:border-teal-500 focus:outline-none"
+                          />
+                        </div>
+
+                        {seriesDetailsOpen && (
+                          <div className="space-y-2 pt-1">
+                            <div>
+                              <label
+                                htmlFor="orig-series-title-input"
+                                className="mb-1 block text-[10.5px] font-semibold text-stone-600 dark:text-slate-300"
+                              >
+                                {uiLang === 'my' ? 'ဇာတ်ကားအမည် (Series Title)' : 'Series Title'}
+                              </label>
+                              <input
+                                id="orig-series-title-input"
+                                type="text"
+                                disabled={isRunning}
+                                value={seriesContinuity.seriesTitle || ''}
+                                onChange={(e) =>
+                                  setSeriesContinuity((prev) =>
+                                    prev ? { ...prev, seriesTitle: e.target.value } : prev
+                                  )
+                                }
+                                placeholder={uiLang === 'my' ? 'ဇာတ်ကားခေါင်းစဉ်...' : 'Movie or series title...'}
+                                className="min-h-[36px] w-full rounded-lg border border-stone-200 dark:border-slate-700/80 bg-white dark:bg-[#0D111A] px-2.5 py-1.5 text-xs text-stone-900 dark:text-slate-100 placeholder:text-stone-400 focus:border-teal-500 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="orig-series-summary-input"
+                                className="mb-1 block text-[10.5px] font-semibold text-stone-600 dark:text-slate-300"
+                              >
+                                {uiLang === 'my'
+                                  ? `Part ${seriesContinuity.partNumber - 1} ဇာတ်ညွှန်း / အကျဉ်းချုပ် (ကိုယ်တိုင် Paste ထည့်နိုင်သည်)`
+                                  : `Part ${seriesContinuity.partNumber - 1} Recap Summary / Script Excerpt`}
+                              </label>
+                              <textarea
+                                id="orig-series-summary-input"
+                                data-testid="director-series-summary-input"
+                                rows={3}
+                                disabled={isRunning}
+                                value={seriesContinuity.previousPartSummary || ''}
+                                onChange={(e) =>
+                                  setSeriesContinuity((prev) =>
+                                    prev ? { ...prev, previousPartSummary: e.target.value } : prev
+                                  )
+                                }
+                                placeholder={
+                                  uiLang === 'my'
+                                    ? 'Part 1 မှာ ဘယ်လိုပြီးသွားလဲ သို့မဟုတ် Part 1 ဇာတ်ညွှန်းစာသားအချို့ ထည့်ထားနိုင်ပါသည်...'
+                                    : 'Paste Part 1 ending summary or sample lines so Part 2 matches the exact phrasing...'
+                                }
+                                className="w-full rounded-lg border border-stone-200 dark:border-slate-700/80 bg-white dark:bg-[#0D111A] px-2.5 py-2 text-xs text-stone-900 dark:text-slate-100 placeholder:text-stone-400 focus:border-teal-500 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Quick 1-Tap Story Combos (Category + Script Style + Tone) */}
                   <div>
                     <div className="mb-1.5 flex items-center justify-between gap-2">

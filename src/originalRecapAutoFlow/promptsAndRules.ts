@@ -76,6 +76,19 @@ export interface OriginalRecapEditSettings {
   timedTexts?: TimedTextOverlay[];
 }
 
+export interface SeriesContinuityContext {
+  seriesTitle?: string;
+  partNumber: number;
+  previousPartSummary?: string;
+  previousPartTailLines?: string[];
+  previousPartStyleSamples?: string[];
+  characterGlossary?: string;
+  lockedCategory?: OriginalRecapCategory;
+  lockedNarrationTone?: NarrationTone;
+  lockedScriptStyle?: ScriptStyle;
+  lockedVoiceId?: string;
+}
+
 export interface OriginalRecapInput {
   videoInput: string;
   category: OriginalRecapCategory;
@@ -101,6 +114,7 @@ export interface OriginalRecapInput {
   watermarkImagePath?: string;
   aiModel?: string;
   editSettings?: OriginalRecapEditSettings;
+  seriesContinuity?: SeriesContinuityContext;
 }
 
 export interface OriginalRecapAiModelOption {
@@ -1026,22 +1040,256 @@ Return STRICT JSON ONLY:
 }`;
 }
 
+function stripPartSuffixFromTitle(rawTitle: string): string {
+  return String(rawTitle || '')
+    .replace(/\s*[-–—|·:(]?\s*(?:part|pt\.?|episode|ep\.?|အပိုင်း)\s*[(\[]?\s*[0-9၀-၉]+\s*[)\]]?\s*\)?\s*$/gi, '')
+    .trim();
+}
+
+export function sanitizeSeriesContinuityContext(raw: unknown): SeriesContinuityContext | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawPart = Math.floor(Number(obj.partNumber) || 1);
+  const partNumber = Math.max(1, Math.min(99, rawPart));
+
+  const seriesTitle =
+    typeof obj.seriesTitle === 'string'
+      ? stripPartSuffixFromTitle(obj.seriesTitle).slice(0, 140)
+      : '';
+  const previousPartSummary =
+    typeof obj.previousPartSummary === 'string'
+      ? obj.previousPartSummary.replace(/\s+/g, ' ').trim().slice(0, 1600)
+      : '';
+  const characterGlossary =
+    typeof obj.characterGlossary === 'string'
+      ? obj.characterGlossary.replace(/\r\n/g, '\n').trim().slice(0, 800)
+      : '';
+
+  const normalizeLines = (val: unknown, maxCount: number): string[] => {
+    if (!Array.isArray(val)) return [];
+    return val
+      .map((item) => (typeof item === 'string' ? item.replace(/\s+/g, ' ').trim().slice(0, 240) : ''))
+      .filter(Boolean)
+      .slice(0, maxCount);
+  };
+
+  const previousPartTailLines = normalizeLines(obj.previousPartTailLines, 8);
+  const previousPartStyleSamples = normalizeLines(obj.previousPartStyleSamples, 6);
+
+  const hasAnyPreviousContext = Boolean(
+    previousPartSummary ||
+      previousPartTailLines.length > 0 ||
+      previousPartStyleSamples.length > 0 ||
+      characterGlossary
+  );
+
+  // Only activate continuity mode for Part 2+ (or if explicit glossary/previous context was supplied)
+  if (partNumber <= 1 && !hasAnyPreviousContext) {
+    return undefined;
+  }
+
+  return {
+    seriesTitle: seriesTitle || undefined,
+    partNumber: Math.max(2, partNumber),
+    previousPartSummary: previousPartSummary || undefined,
+    previousPartTailLines: previousPartTailLines.length > 0 ? previousPartTailLines : undefined,
+    previousPartStyleSamples:
+      previousPartStyleSamples.length > 0 ? previousPartStyleSamples : undefined,
+    characterGlossary: characterGlossary || undefined,
+    lockedCategory:
+      typeof obj.lockedCategory === 'string'
+        ? (obj.lockedCategory as OriginalRecapCategory)
+        : undefined,
+    lockedNarrationTone:
+      typeof obj.lockedNarrationTone === 'string'
+        ? (obj.lockedNarrationTone as NarrationTone)
+        : undefined,
+    lockedScriptStyle:
+      typeof obj.lockedScriptStyle === 'string'
+        ? (obj.lockedScriptStyle as ScriptStyle)
+        : undefined,
+    lockedVoiceId:
+      typeof obj.lockedVoiceId === 'string' && obj.lockedVoiceId.trim()
+        ? obj.lockedVoiceId.trim().slice(0, 80)
+        : undefined
+  };
+}
+
+/**
+ * Captures an exact Series Continuity handoff package from a completed Part N recap
+ * so Part N+1 automatically preserves identical speaking style, sentence endings,
+ * character names, terminology, story arc, and narrator voice.
+ */
+export function buildSeriesContinuityFromCompletedResult(params: {
+  result: Pick<OriginalRecapResult, 'title' | 'masterSummary' | 'sentences'>;
+  completedPartNumber: number;
+  previousContext?: SeriesContinuityContext;
+  category: OriginalRecapCategory;
+  narrationTone: NarrationTone;
+  scriptStyle: ScriptStyle;
+  voiceId: string;
+  characterGlossary?: string;
+}): SeriesContinuityContext {
+  const completedPart = Math.max(1, Math.min(98, Math.floor(params.completedPartNumber || 1)));
+  const nextPart = completedPart + 1;
+
+  const cleanSeriesTitle =
+    stripPartSuffixFromTitle(params.previousContext?.seriesTitle || '') ||
+    stripPartSuffixFromTitle(params.result.title || '') ||
+    'Movie Recap Series';
+
+  const sentenceTexts = Array.isArray(params.result.sentences)
+    ? params.result.sentences
+        .slice()
+        .sort((a, b) => a.index - b.index)
+        .map((s) => String(s?.text || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+    : [];
+
+  // Lock style samples from Part 1 (or current part if Part 1) so narrator voice never drifts across Parts 1 -> 2 -> 3 -> 4
+  const openingSamples = sentenceTexts.slice(0, 3);
+  const midIdx = sentenceTexts.length > 6 ? Math.floor(sentenceTexts.length / 2) : -1;
+  const currentStyleSamples =
+    midIdx > 2 ? [...openingSamples, sentenceTexts[midIdx]] : openingSamples;
+  const lockedStyleSamples =
+    params.previousContext?.previousPartStyleSamples &&
+    params.previousContext.previousPartStyleSamples.length > 0
+      ? params.previousContext.previousPartStyleSamples.slice(0, 5)
+      : currentStyleSamples.slice(0, 5);
+
+  // Always capture the last 6 spoken sentences from the JUST-COMPLETED part so Part N+1 picks up seamlessly
+  const tailLines = sentenceTexts.slice(-6);
+
+  // Build concise rolling story recap across parts (capped cleanly to avoid prompt bloat)
+  const latestSummary = String(params.result.masterSummary || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 750);
+  const priorSummary = String(params.previousContext?.previousPartSummary || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 650);
+  const combinedSummary = priorSummary
+    ? `${priorSummary} | Part ${completedPart}: ${latestSummary}`.slice(0, 1550)
+    : `Part ${completedPart}: ${latestSummary}`.slice(0, 1550);
+
+  const glossary =
+    typeof params.characterGlossary === 'string' && params.characterGlossary.trim()
+      ? params.characterGlossary.trim().slice(0, 800)
+      : params.previousContext?.characterGlossary;
+
+  return {
+    seriesTitle: cleanSeriesTitle,
+    partNumber: nextPart,
+    previousPartSummary: combinedSummary || undefined,
+    previousPartTailLines: tailLines.length > 0 ? tailLines : undefined,
+    previousPartStyleSamples: lockedStyleSamples.length > 0 ? lockedStyleSamples : undefined,
+    characterGlossary: glossary || undefined,
+    lockedCategory: params.category,
+    lockedNarrationTone: params.narrationTone,
+    lockedScriptStyle: params.scriptStyle,
+    lockedVoiceId: params.voiceId
+  };
+}
+
+export function buildSeriesContinuityPromptBlock(
+  rawCtx: SeriesContinuityContext | undefined,
+  targetLanguage: string,
+  role: 'architect' | 'scriptwriter' | 'editor'
+): string {
+  const ctx = sanitizeSeriesContinuityContext(rawCtx);
+  if (!ctx) return '';
+
+  const prevPartNum = Math.max(1, ctx.partNumber - 1);
+  const isBurmese = isBurmeseLanguage(targetLanguage);
+  const titleLine = ctx.seriesTitle ? `SERIES TITLE: ${ctx.seriesTitle}\n` : '';
+  const glossaryBlock = ctx.characterGlossary
+    ? `CHARACTER NAMES, PRONOUNS & TERMINOLOGY LOCK (MUST USE IDENTICAL SPELLING/TERMS):\n${ctx.characterGlossary}\n`
+    : '';
+  const summaryBlock = ctx.previousPartSummary
+    ? `STORY SO FAR (UP TO PART ${prevPartNum}):\n${ctx.previousPartSummary}\n`
+    : '';
+  const styleSamplesBlock =
+    ctx.previousPartStyleSamples && ctx.previousPartStyleSamples.length > 0
+      ? `PART 1/${prevPartNum} NARRATOR VOICE & PHRASING SAMPLES (MIRROR THIS EXACT REGISTER, SENTENCE ENDINGS, PRONOUNS & VOCABULARY):\n${ctx.previousPartStyleSamples
+          .map((l, i) => `- ${i + 1}) ${l}`)
+          .join('\n')}\n`
+      : '';
+  const tailBlock =
+    ctx.previousPartTailLines && ctx.previousPartTailLines.length > 0
+      ? `EXACT ENDING LINES OF PART ${prevPartNum} (CONTINUE DIRECTLY FROM THIS MOMENT — DO NOT START LIKE A NEW MOVIE):\n${ctx.previousPartTailLines
+          .map((l, i) => `- ${i + 1}) ${l}`)
+          .join('\n')}\n`
+      : '';
+
+  if (role === 'architect') {
+    return `\n=== SERIES CONTINUATION MODE — PART ${ctx.partNumber} (CONTINUING FROM PART ${prevPartNum}) ===
+${titleLine}${glossaryBlock}${summaryBlock}${tailBlock}CONTINUITY RULES FOR MASTER BLUEPRINT:
+- This video is PART ${ctx.partNumber} of the SAME ongoing story — NOT a brand-new standalone video.
+- Keep ALL character names, nicknames, relationships, and terminology 100% consistent with Part ${prevPartNum}.
+- Connect the opening of THIS video directly to the ending of Part ${prevPartNum}.
+- Title should clearly reflect the same series (e.g. "${ctx.seriesTitle || 'Series'} - Part ${ctx.partNumber}").
+============================================================\n`;
+  }
+
+  if (role === 'editor') {
+    const compactRefs = [
+      ...(ctx.previousPartStyleSamples || []).slice(0, 2),
+      ...(ctx.previousPartTailLines || []).slice(-2)
+    ].slice(0, 4);
+    const refLines =
+      compactRefs.length > 0
+        ? `REFERENCE SPEAKING STYLE FROM PART ${prevPartNum} (MATCH THIS EXACT TONE, PRONOUNS & ENDINGS):\n${compactRefs
+            .map((l) => `- ${l}`)
+            .join('\n')}\n`
+        : '';
+    return `\n=== SERIES CONTINUITY LOCK (PART ${ctx.partNumber} · CONTINUING PART ${prevPartNum}) ===
+${titleLine}${glossaryBlock}${refLines}- Preserve the EXACT same narrator speaking register, pronouns, honorifics, and character names as Part ${prevPartNum}.
+- NEVER rewrite this sentence as if introducing a brand-new movie or switching speaking style.
+============================================================\n`;
+  }
+
+  // role === 'scriptwriter'
+  const burmeseRules = isBurmese
+    ? `
+- မြန်မာစကားပြောဟန် တစ်ထပ်တည်းတူရမည်: Part ${prevPartNum} မှာသုံးခဲ့တဲ့ နာမ်စား (သူ/သူမ/ကောင်လေး/မင်းသား/ဦးလေး စသဖြင့်)၊ ဇာတ်ကောင်အမည်ခေါ်ပုံ၊ ဝါကျအဆုံးသတ်ပုံ (ဥပမာ - ပါတယ်/လိုက်တယ်/ဖြစ်သွားခဲ့တယ်/ဗျာ/နော်) နဲ့ ပြောပြတဲ့အရှိန်အဟုန်အတိုင်း တစ်ထပ်တည်း ဆက်ပြောရမည်။
+- ဗီဒီယိုအသစ်တစ်ပုဒ်လို လုံးဝမစရ: "ဒီနေ့ပြောပြပေးမယ့် ဇာတ်ကားကတော့..." / "ဒီဗီဒီယိုမှာတော့..." လို အစကနေပြန်မိတ်ဆက်ခြင်း လုံးဝမလုပ်ရ။
+- အပိုင်း (${ctx.partNumber}) အဆက်အဖြစ် တိုက်ရိုက်ဆက်ပြောပါ: Part ${prevPartNum} ရဲ့ နောက်ဆုံးစာကြောင်းကနေ ချောချောမွေ့မွေ့ တန်းဆက်ပြီး (ဥပမာ - "ရှေ့အပိုင်းမှာ ... ပြီးနောက် အခု အပိုင်း (${ctx.partNumber}) မှာတော့..." သို့မဟုတ် ဇာတ်လမ်းအဆက်အတိုင်း တိုက်ရိုက်) ဒီဗီဒီယိုထဲက အခန်းသစ်တွေကို ဆက်လက်ပြောပြပါ။`
+    : `
+- MATCH EXACT NARRATOR VOICE: Mirror the exact phrasing, pronouns, sentence endings, vocabulary, and energy used in Part ${prevPartNum}.
+- NEVER OPEN LIKE A BRAND-NEW MOVIE: Do NOT say "Today we are recapping a movie about..." or re-introduce the whole premise from scratch.
+- DIRECT CONTINUATION: Open smoothly right where Part ${prevPartNum}'s last line left off (brief 1-sentence bridge max), then immediately narrate the new events in this Part ${ctx.partNumber} video.`;
+
+  return `\n=== SERIES CONTINUATION MODE — PART ${ctx.partNumber} (CONTINUING FROM PART ${prevPartNum}) ===
+${titleLine}${glossaryBlock}${summaryBlock}${styleSamplesBlock}${tailBlock}MANDATORY MULTI-PART CONTINUITY RULES:
+1. This video is PART ${ctx.partNumber} of the EXACT SAME story as Part ${prevPartNum} — viewers ALREADY watched Part ${prevPartNum}.
+2. Keep EVERY character name, nickname, relationship, and term 100% identical to Part ${prevPartNum}. NEVER rename characters or switch speaking tone mid-series.
+3. Do NOT re-summarize all of Part ${prevPartNum}; bridge in at most 1 brief opening phrase and spend 95%+ of the narration on the NEW scenes observed in THIS Part ${ctx.partNumber} video.${burmeseRules}
+============================================================\n`;
+}
+
 export function buildStage2MasterArchitectPrompt(params: {
   category: OriginalRecapCategory;
   customCategory?: string;
   sourceDurationSec: number;
   targetLanguage: string;
   observedBeatLogs: string;
+  seriesContinuity?: SeriesContinuityContext;
 }): string {
   const categoryPrompt = getCategoryPrompt(params.category, params.customCategory);
   const dur = Number(params.sourceDurationSec.toFixed(2));
+  const continuityBlock = buildSeriesContinuityPromptBlock(
+    params.seriesContinuity,
+    params.targetLanguage,
+    'architect'
+  );
   return `You are the Master Story Architect Agent in an Original Video Recap Studio.
 
 ${categoryPrompt}
 
 SOURCE VIDEO DURATION: ${dur} seconds.
 TARGET LANGUAGE: ${params.targetLanguage}
-
+${continuityBlock}
 OBSERVED BEAT LOGS:
 ${params.observedBeatLogs}
 
@@ -1085,11 +1333,17 @@ export function buildStage4LeadScriptwriterPrompt(params: {
   sourceDurationSec: number;
   masterSummary: string;
   chronologicalVisualBeats: string;
+  seriesContinuity?: SeriesContinuityContext;
 }): string {
   const categoryPrompt = getCategoryPrompt(params.category, params.customCategory);
   const tonePrompt = getNarrationTonePrompt(params.narrationTone);
   const stylePrompt = getScriptStylePrompt(params.scriptStyle);
   const spokenScriptRules = buildStage3SpokenScriptRules(params.targetLanguage);
+  const continuityBlock = buildSeriesContinuityPromptBlock(
+    params.seriesContinuity,
+    params.targetLanguage,
+    'scriptwriter'
+  );
   const sourceDur = Number(params.sourceDurationSec.toFixed(2));
   const maximumRefSec = Number(Math.max(0.1, params.sourceDurationSec - 0.1).toFixed(2));
   const targetDurNote =
@@ -1108,7 +1362,7 @@ ${stylePrompt}
 
 TARGET LENGTH: ${params.targetLength}${targetDurNote} — Write between ${params.minSentences} and ${params.maxSentences} spoken sentences in ${params.targetLanguage}.
 SOURCE VIDEO DURATION: ${sourceDur}s.
-
+${continuityBlock}
 === MASTER STORY BLUEPRINT ===
 ${params.masterSummary}
 
@@ -1155,6 +1409,7 @@ export function buildStage5SentenceEditorPrompt(params: {
   masterSummary: string;
   visualHint: string;
   currentSentence: string;
+  seriesContinuity?: SeriesContinuityContext;
 }): string {
   const categoryPrompt = getCategoryPrompt(params.category, params.customCategory);
   const tonePrompt = getNarrationTonePrompt(params.narrationTone);
@@ -1162,6 +1417,11 @@ export function buildStage5SentenceEditorPrompt(params: {
     ? `\nSCRIPT STYLE (${params.scriptStyle}): ${getScriptStylePrompt(params.scriptStyle)}\n`
     : '';
   const spokenRules = buildStage3SpokenScriptRules(params.targetLanguage);
+  const continuityBlock = buildSeriesContinuityPromptBlock(
+    params.seriesContinuity,
+    params.targetLanguage,
+    'editor'
+  );
 
   return `You are a professional Original Recap Script Editor.
 
@@ -1170,7 +1430,7 @@ ${categoryPrompt}
 ${tonePrompt}
 ${styleLine}
 TARGET LANGUAGE: ${params.targetLanguage}
-
+${continuityBlock}
 STORY BLUEPRINT:
 ${params.masterSummary}
 

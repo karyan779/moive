@@ -24,6 +24,7 @@ import {
   mergeChronologicalBeatLogs,
   formatObservedBeatLogsText,
   sanitizeSpokenSentenceText,
+  sanitizeSeriesContinuityContext,
   validateGeneratedSentences,
   validateSceneMatchCandidate,
   normalizeAiSceneMatchCandidate,
@@ -47,6 +48,7 @@ import {
   type NarrationTone,
   type TargetLength,
   type OriginalRecapEditSettings,
+  type SeriesContinuityContext,
   type AnalysisWindow,
   type AbsoluteSceneBeat,
   type SceneObserverOutput,
@@ -230,6 +232,7 @@ export interface RunOriginalRecapWorkersInput {
   voiceConfig: WorkerVoiceConfig;
   audioConfig?: WorkerAudioConfig;
   renderConfig?: WorkerRenderConfig;
+  seriesContinuity?: SeriesContinuityContext;
   // Optional isolated orchestration controls
   jobId?: string;
   aiModel?: string;
@@ -1036,12 +1039,14 @@ export async function runOriginalRecapWorkers(
         beatCount: mergedBeats.length
       },
       execute: async () => {
+        const effectiveSeriesContinuity = sanitizeSeriesContinuityContext(params.seriesContinuity);
         const stage2Prompt = buildStage2MasterArchitectPrompt({
           category: params.category,
           customCategory: params.customCategory,
           sourceDurationSec: probe.durationSec,
           targetLanguage: params.targetLanguage,
-          observedBeatLogs: observedBeatLogsText
+          observedBeatLogs: observedBeatLogsText,
+          seriesContinuity: effectiveSeriesContinuity
         });
         const raw = await adapters.generateJsonText(stage2Prompt, cfg.requestTimeoutMs);
         let parsed: MasterStoryBlueprint;
@@ -1116,6 +1121,7 @@ export async function runOriginalRecapWorkers(
         sourceDurationSec: probe.durationSec
       },
       execute: async () => {
+        const effectiveSeriesContinuity = sanitizeSeriesContinuityContext(params.seriesContinuity);
         const stage4Prompt = buildStage4LeadScriptwriterPrompt({
           category: params.category,
           customCategory: params.customCategory,
@@ -1128,7 +1134,8 @@ export async function runOriginalRecapWorkers(
           targetLanguage: params.targetLanguage,
           sourceDurationSec: probe.durationSec,
           masterSummary,
-          chronologicalVisualBeats: observedBeatLogsText
+          chronologicalVisualBeats: observedBeatLogsText,
+          seriesContinuity: effectiveSeriesContinuity
         });
         const raw = await adapters.generateJsonText(stage4Prompt, cfg.requestTimeoutMs);
         let parsed: { sentences: unknown[] };
@@ -1272,6 +1279,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
         }
       },
       execute: async () => {
+        const effectiveSeriesContinuity = sanitizeSeriesContinuityContext(params.seriesContinuity);
         const stage5Prompt = buildStage5SentenceEditorPrompt({
           category: params.category,
           customCategory: params.customCategory,
@@ -1280,7 +1288,8 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
           targetLanguage: params.targetLanguage,
           masterSummary,
           visualHint: s.visualHint,
-          currentSentence: s.text
+          currentSentence: s.text,
+          seriesContinuity: effectiveSeriesContinuity
         });
         const raw = await adapters.generateJsonText(stage5Prompt, cfg.requestTimeoutMs);
         const parsed = parseStrictJsonResponse<{ text: string }>(raw);

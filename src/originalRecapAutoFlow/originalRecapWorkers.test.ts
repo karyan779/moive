@@ -31,6 +31,12 @@ import {
   resolveSentenceBounds,
   resolveUploadedVideoTargetPlan,
   buildOriginalRecapResizeExportPlan,
+  buildSeriesContinuityFromCompletedResult,
+  sanitizeSeriesContinuityContext,
+  buildSeriesContinuityPromptBlock,
+  buildStage2MasterArchitectPrompt,
+  buildStage4LeadScriptwriterPrompt,
+  buildStage5SentenceEditorPrompt,
   countVisualSubtitleChars,
   computeMaxVisualCharsForFrame,
   enforceNonOverlappingSubtitleTimeline,
@@ -1878,5 +1884,210 @@ test('POST /api/original-recap/export-size enforces allowlists/path-safety and r
     }
   }
 });
+
+test('Series Continuity (Part 1 -> Part 2 -> Part 3) preserves exact Burmese speaking phrasing, character names, and blocks brand-new-movie intros across Stage 2, 4, and 5', async () => {
+  // 1. Standalone Part 1 with no continuity context emits ZERO series continuity text
+  assert.equal(sanitizeSeriesContinuityContext({ partNumber: 1 }), undefined);
+  assert.equal(buildSeriesContinuityPromptBlock(undefined, 'Burmese', 'scriptwriter'), '');
+
+  // 2. Capture Part 1 -> Part 2 handoff from a completed Part 1 recap
+  const part1Result = {
+    title: 'မုန်တိုင်းကြားက သူရဲကောင်း - Part 1',
+    masterSummary: 'လီမင်က ဦးလေးချန်ရဲ့ စက်ရုံမှာ အလုပ်လုပ်ရင်း လျှို့ဝှက်စာချုပ်ကို တွေ့သွားခဲ့တယ်။',
+    sentences: [
+      { index: 1, text: 'ဒီဇာတ်ကားမှာတော့ လီမင်ဆိုတဲ့ ကောင်လေးက စက်ရုံမှာ ကြိုးစားအလုပ်လုပ်နေတာဗျ။', refSec: 5, visualHint: 'Factory intro' },
+      { index: 2, text: 'ဦးလေးချန်က သူ့ကို အမြဲတမ်း မျက်စိဒေါက်ထောက် ကြည့်နေခဲ့ပါတယ်။', refSec: 25, visualHint: 'Uncle Chen watching' },
+      { index: 3, text: 'ညဘက်ရောက်တော့ လီမင်က ရုံးခန်းထဲမှာ လျှို့ဝှက်စာအိတ်တစ်အိတ်ကို တွေ့သွားခဲ့တာနော်။', refSec: 50, visualHint: 'Secret envelope' },
+      { index: 4, text: 'အဲ့ဒီအချိန်မှာပဲ တံခါးဝကနေ ခြေသံတွေကြားလိုက်ရပြီး လီမင်တစ်ယောက် ထိတ်လန့်သွားခဲ့ပါတော့တယ်။', refSec: 80, visualHint: 'Footsteps at door' }
+    ]
+  };
+
+  const part2Ctx = buildSeriesContinuityFromCompletedResult({
+    result: part1Result,
+    completedPartNumber: 1,
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    voiceId: 'thiha',
+    characterGlossary: 'လီမင် = အဓိကမင်းသား, ဦးလေးချန် = စက်ရုံသူဌေး'
+  });
+
+  assert.equal(part2Ctx.partNumber, 2);
+  assert.equal(part2Ctx.seriesTitle, 'မုန်တိုင်းကြားက သူရဲကောင်း');
+  assert.equal(part2Ctx.lockedVoiceId, 'thiha');
+  assert.equal(part2Ctx.lockedScriptStyle, 'Storytelling');
+  assert.equal(part2Ctx.lockedNarrationTone, 'Dramatic');
+  assert.ok(part2Ctx.previousPartTailLines?.some((l) => l.includes('ထိတ်လန့်သွားခဲ့ပါတော့တယ်။')));
+  assert.ok(part2Ctx.previousPartStyleSamples?.some((l) => l.includes('လီမင်ဆိုတဲ့ ကောင်လေး')));
+
+  // 3. Verify Stage 2, Stage 4, and Stage 5 prompts all embed strict Burmese continuity & character lock
+  const s2Prompt = buildStage2MasterArchitectPrompt({
+    category: 'Movie / Series',
+    sourceDurationSec: 120,
+    targetLanguage: 'Burmese',
+    observedBeatLogs: '[0.0s - 10.0s] (high) Visual: Door opens | Audio: none',
+    seriesContinuity: part2Ctx
+  });
+  assert.ok(s2Prompt.includes('SERIES CONTINUATION MODE — PART 2 (CONTINUING FROM PART 1)'));
+  assert.ok(s2Prompt.includes('လီမင် = အဓိကမင်းသား'));
+
+  const s4Prompt = buildStage4LeadScriptwriterPrompt({
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    targetLength: 'Short',
+    minSentences: 8,
+    maxSentences: 14,
+    targetDurationSec: 60,
+    targetLanguage: 'Burmese',
+    sourceDurationSec: 120,
+    masterSummary: 'Part 2 continues right after footsteps at the door.',
+    chronologicalVisualBeats: '[0.0s - 10.0s] (high) Visual: Uncle Chen enters | Audio: none',
+    seriesContinuity: part2Ctx
+  });
+  assert.ok(s4Prompt.includes('SERIES CONTINUATION MODE — PART 2 (CONTINUING FROM PART 1)'));
+  assert.ok(s4Prompt.includes('ဗီဒီယိုအသစ်တစ်ပုဒ်လို လုံးဝမစရ'));
+  assert.ok(s4Prompt.includes('မြန်မာစကားပြောဟန် တစ်ထပ်တည်းတူရမည်'));
+  assert.ok(s4Prompt.includes('ထိတ်လန့်သွားခဲ့ပါတော့တယ်။'));
+
+  const s5Prompt = buildStage5SentenceEditorPrompt({
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    targetLanguage: 'Burmese',
+    masterSummary: 'Part 2 summary',
+    visualHint: 'Uncle Chen enters office',
+    currentSentence: 'တံခါးပွင့်လာချိန်မှာတော့ ဦးလေးချန်က ဝင်လာခဲ့ပါတယ်။',
+    seriesContinuity: part2Ctx
+  });
+  assert.ok(s5Prompt.includes('SERIES CONTINUITY LOCK (PART 2 · CONTINUING PART 1)'));
+  assert.ok(s5Prompt.includes('လီမင် = အဓိကမင်းသား'));
+
+  // 4. Verify Part 2 -> Part 3 keeps Part 1 original style samples locked while rolling summary + Part 2 ending
+  const part3Ctx = buildSeriesContinuityFromCompletedResult({
+    result: {
+      title: 'မုန်တိုင်းကြားက သူရဲကောင်း - Part 2',
+      masterSummary: 'ဦးလေးချန်နဲ့ လီမင် ထိပ်တိုက်တွေ့ပြီး လီမင် ထွက်ပြေးလွတ်မြောက်သွားခဲ့တယ်။',
+      sentences: [
+        { index: 1, text: 'ရှေ့အပိုင်းအဆက် ဦးလေးချန် ဝင်လာတော့ လီမင် ပြတင်းပေါက်ကနေ ခုန်ချပြေးသွားခဲ့ပါတယ်။', refSec: 8, visualHint: 'Window escape' }
+      ]
+    },
+    completedPartNumber: 2,
+    previousContext: part2Ctx,
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    voiceId: 'thiha'
+  });
+  assert.equal(part3Ctx.partNumber, 3);
+  assert.equal(part3Ctx.seriesTitle, 'မုန်တိုင်းကြားက သူရဲကောင်း');
+  assert.ok(part3Ctx.previousPartSummary?.includes('Part 1:'));
+  assert.ok(part3Ctx.previousPartSummary?.includes('Part 2:'));
+  assert.ok(part3Ctx.previousPartStyleSamples?.some((l) => l.includes('လီမင်ဆိုတဲ့ ကောင်လေး')));
+  assert.ok(part3Ctx.previousPartTailLines?.some((l) => l.includes('ခုန်ချပြေးသွားခဲ့ပါတယ်။')));
+
+  // 5. Verify sequential generateOriginalRecap forwards seriesContinuity into Stage 2, 4, and 5 prompts
+  const { generateOriginalRecap } = await import('./originalRecapService');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orig-series-test-'));
+  const fakeSrc = path.join(tmpDir, 'part2.mp4');
+  fs.writeFileSync(fakeSrc, 'fake-mp4');
+  const seenPrompts: string[] = [];
+
+  try {
+    const seqRes = await generateOriginalRecap(
+      {
+        videoInput: fakeSrc,
+        category: 'Movie / Series',
+        targetLanguage: 'Burmese',
+        scriptStyle: 'Storytelling',
+        narrationTone: 'Dramatic',
+        targetLength: 'Short',
+        targetDurationSec: 20,
+        voiceId: 'thiha',
+        seriesContinuity: part2Ctx
+      },
+      {
+        adapters: {
+          resolveVideoPath: async () => fakeSrc,
+          resolveOptionalAudioPath: async () => null,
+          probeVideo: async () => ({
+            durationSec: 40,
+            width: 720,
+            height: 1280,
+            fps: 24,
+            hasAudio: true
+          }),
+          extractVideoWindow: async (_src, _w, dest) => {
+            fs.writeFileSync(dest, 'clip');
+            return dest;
+          },
+          detectShotCuts: async () => [0, 10, 20, 30],
+          generateJsonWithVideo: async (prompt) => {
+            if (prompt.includes('Scene Observer')) {
+              return JSON.stringify({
+                summary: 'Part 2 clip',
+                beats: [
+                  { relStartSec: 0, relEndSec: 15, visualAction: 'Uncle Chen opens office door', dialogueOrSound: 'none', importance: 'high' },
+                  { relStartSec: 15, relEndSec: 38, visualAction: 'Li Ming escapes through window', dialogueOrSound: 'none', importance: 'high' }
+                ]
+              });
+            }
+            return JSON.stringify({ matches: [] });
+          },
+          generateJsonText: async (prompt) => {
+            seenPrompts.push(prompt);
+            if (prompt.includes('Master Story Architect')) {
+              return JSON.stringify({
+                suggestedTitle: 'မုန်တိုင်းကြားက သူရဲကောင်း - Part 2',
+                masterSummary: 'Part 2 escape arc.'
+              });
+            }
+            if (prompt.includes('Lead Recap Scriptwriter')) {
+              return JSON.stringify({
+                sentences: [
+                  { index: 1, text: 'ရှေ့အပိုင်းအဆက် တံခါးပွင့်လာချိန်မှာ ဦးလေးချန် ဝင်လာခဲ့ပါတယ်။', refSec: 5, visualHint: 'Door opens' },
+                  { index: 2, text: 'လီမင်လည်း စာအိတ်ကိုယူပြီး ပြတင်းပေါက်ကနေ ခုန်ချပြေးသွားခဲ့တာဗျ။', refSec: 22, visualHint: 'Window escape' }
+                ]
+              });
+            }
+            if (prompt.includes('Original Recap Script Editor')) {
+              return JSON.stringify({
+                text: 'လီမင်က စာအိတ်ကိုကိုင်ပြီး ပြတင်းပေါက်ကနေ အမြန်ခုန်ချပြေးသွားခဲ့တာဗျ။'
+              });
+            }
+            return JSON.stringify({ matches: [] });
+          },
+          synthesizeSentenceVoiceover: async ({ destWavPath }) => {
+            fs.writeFileSync(destWavPath, 'wav');
+            return { wavPath: destWavPath, durationSec: 4.5 };
+          },
+          applyTempoToAudio: async (_inWav, outWav) => {
+            fs.writeFileSync(outWav, 'wav');
+            return { wavPath: outWav, durationSec: 4.5 };
+          },
+          assembleVoiceoverMaster: async (_clips, outWav) => {
+            fs.writeFileSync(outWav, 'master');
+            return { wavPath: outWav, durationSec: 9.0 };
+          },
+          renderFinalVideo: async ({ outputVideoPath }) => {
+            fs.writeFileSync(outputVideoPath, 'mp4');
+            return outputVideoPath;
+          }
+        }
+      }
+    );
+
+    assert.equal(seqRes.success, true, `Expected sequential Part 2 success, got ${seqRes.error}`);
+    const architectPrompt = seenPrompts.find((p) => p.includes('Master Story Architect')) || '';
+    const writerPrompt = seenPrompts.find((p) => p.includes('Lead Recap Scriptwriter')) || '';
+    const editorPrompt = seenPrompts.find((p) => p.includes('Original Recap Script Editor')) || '';
+    assert.ok(architectPrompt.includes('SERIES CONTINUATION MODE — PART 2'), 'Stage 2 missing series continuity');
+    assert.ok(writerPrompt.includes('SERIES CONTINUATION MODE — PART 2'), 'Stage 4 missing series continuity');
+    assert.ok(editorPrompt.includes('SERIES CONTINUITY LOCK (PART 2'), 'Stage 5 missing series continuity');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
