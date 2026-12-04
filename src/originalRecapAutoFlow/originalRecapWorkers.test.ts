@@ -2472,6 +2472,102 @@ test('Real FFmpeg Original mode render preserves exact 4.50s video duration when
   }
 });
 
+test('POST /api/original-recap/export-size asyncMode returns 202 and completes via GET /export-size-status/:resizeJobId without blocking HTTP', async () => {
+  const express = (await import('express')).default;
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/original-recap', createOriginalRecapRouter());
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  fs.mkdirSync(ORIGINAL_RECAP_WORK_DIR, { recursive: true });
+  const rand = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+  const masterFilename = `orig_async_resize_${rand}.mp4`;
+  const masterPath = path.join(ORIGINAL_RECAP_WORK_DIR, masterFilename);
+  const createdFiles = [masterPath];
+
+  try {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=darkred:s=720x1280:d=0.4:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=520:duration=0.4',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest',
+      masterPath
+    ]);
+
+    const startRes = await fetch(`${baseUrl}/api/original-recap/export-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: masterFilename,
+        aspectRatio: '16:9',
+        fitMode: 'pad',
+        outputHD: false,
+        asyncMode: true
+      })
+    });
+    assert.equal(startRes.status, 202);
+    const startJson = (await startRes.json()) as {
+      ok: boolean;
+      async: boolean;
+      resizeJobId: string;
+      status: string;
+    };
+    assert.equal(startJson.ok, true);
+    assert.equal(startJson.async, true);
+    assert.ok(startJson.resizeJobId.startsWith('resize_'));
+    createdFiles.push(path.join(ORIGINAL_RECAP_WORK_DIR, `${startJson.resizeJobId}.resize.json`));
+
+    // Poll until completed
+    let finalJson: { ok: boolean; status: string; outputVideoUrl?: string; outW?: number; outH?: number } | null = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      const pollRes = await fetch(
+        `${baseUrl}/api/original-recap/export-size-status/${encodeURIComponent(startJson.resizeJobId)}`
+      );
+      assert.equal(pollRes.status, 200);
+      const body = (await pollRes.json()) as {
+        ok: boolean;
+        status: string;
+        outputVideoUrl?: string;
+        outW?: number;
+        outH?: number;
+      };
+      if (body.status === 'completed' || body.status === 'failed') {
+        finalJson = body;
+        break;
+      }
+    }
+
+    assert.ok(finalJson, 'Expected async resize job to finish');
+    assert.equal(finalJson.status, 'completed');
+    assert.equal(finalJson.outW, 1280);
+    assert.equal(finalJson.outH, 720);
+    assert.ok(finalJson.outputVideoUrl);
+    const outName = path.basename(finalJson.outputVideoUrl);
+    const outPath = path.join(ORIGINAL_RECAP_WORK_DIR, outName);
+    createdFiles.push(outPath);
+    assert.ok(fs.existsSync(outPath) && fs.statSync(outPath).size > 1024);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    for (const f of createdFiles) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {}
+    }
+  }
+});
+
 
 
 

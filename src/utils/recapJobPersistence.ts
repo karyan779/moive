@@ -22,6 +22,30 @@ export interface StorageLike {
   removeItem(key: string): void;
 }
 
+export interface PersistedDirectorResizeJob {
+  resizeJobId: string;
+  aspectRatio: string;
+  fitMode: 'pad' | 'crop';
+  outputHD: boolean;
+  startedAt: number;
+}
+
+export interface PersistedDirectorCompletedSnapshot {
+  outputVideoUrl: string;
+  baseOutputVideoUrl: string;
+  preThumbOutputVideoUrl?: string;
+  exportAspectRatio?: string;
+  exportFitMode?: 'pad' | 'crop';
+  exportOutputHD?: boolean;
+  appliedExportKey?: string;
+  appliedExportDims?: { outW: number; outH: number } | null;
+  title?: string;
+  masterSummary?: string;
+  sentences?: Array<{ index: number; text: string }>;
+  subtitleTimeline?: Array<{ index: number; startSec: number; endSec: number; text: string }>;
+  activeResizeJob?: PersistedDirectorResizeJob | null;
+}
+
 export interface PersistedDirectorJobRecord {
   jobId: string;
   startedAt: number;
@@ -31,6 +55,7 @@ export interface PersistedDirectorJobRecord {
   targetLanguage?: string;
   subtitleLanguage?: string;
   aspectRatio?: AspectRatioMode;
+  completedSnapshot?: PersistedDirectorCompletedSnapshot;
 }
 
 export interface PersistedRecapStudioJobRecord {
@@ -80,7 +105,22 @@ export function savePersistedDirectorJob(
   try {
     store.setItem(PERSISTED_DIRECTOR_JOB_KEY, JSON.stringify(record));
   } catch {
-    // Ignore storage quota errors
+    // Fallback without bulky sentences/subtitles if quota is tight
+    try {
+      const compact: PersistedDirectorJobRecord = {
+        ...record,
+        completedSnapshot: record.completedSnapshot
+          ? {
+              ...record.completedSnapshot,
+              sentences: record.completedSnapshot.sentences?.slice(0, 40),
+              subtitleTimeline: record.completedSnapshot.subtitleTimeline?.slice(0, 60)
+            }
+          : undefined
+      };
+      store.setItem(PERSISTED_DIRECTOR_JOB_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 }
 
@@ -105,11 +145,79 @@ export function loadPersistedDirectorJob(
     }
     const status =
       parsed.status === 'completed' || parsed.status === 'failed' ? parsed.status : 'running';
+    const rawSnap = parsed.completedSnapshot;
+    const completedSnapshot: PersistedDirectorCompletedSnapshot | undefined =
+      rawSnap && typeof rawSnap.outputVideoUrl === 'string' && rawSnap.outputVideoUrl.trim()
+        ? {
+            outputVideoUrl: rawSnap.outputVideoUrl.trim(),
+            baseOutputVideoUrl:
+              typeof rawSnap.baseOutputVideoUrl === 'string' && rawSnap.baseOutputVideoUrl.trim()
+                ? rawSnap.baseOutputVideoUrl.trim()
+                : rawSnap.outputVideoUrl.trim(),
+            preThumbOutputVideoUrl:
+              typeof rawSnap.preThumbOutputVideoUrl === 'string'
+                ? rawSnap.preThumbOutputVideoUrl
+                : '',
+            exportAspectRatio:
+              typeof rawSnap.exportAspectRatio === 'string'
+                ? rawSnap.exportAspectRatio
+                : 'original',
+            exportFitMode: rawSnap.exportFitMode === 'crop' ? 'crop' : 'pad',
+            exportOutputHD: Boolean(rawSnap.exportOutputHD),
+            appliedExportKey:
+              typeof rawSnap.appliedExportKey === 'string'
+                ? rawSnap.appliedExportKey
+                : 'original|pad|false',
+            appliedExportDims:
+              rawSnap.appliedExportDims &&
+              Number.isFinite(rawSnap.appliedExportDims.outW) &&
+              Number.isFinite(rawSnap.appliedExportDims.outH)
+                ? {
+                    outW: Number(rawSnap.appliedExportDims.outW),
+                    outH: Number(rawSnap.appliedExportDims.outH)
+                  }
+                : null,
+            title: typeof rawSnap.title === 'string' ? rawSnap.title : '',
+            masterSummary: typeof rawSnap.masterSummary === 'string' ? rawSnap.masterSummary : '',
+            sentences: Array.isArray(rawSnap.sentences)
+              ? rawSnap.sentences
+                  .filter((s) => s && typeof s.text === 'string')
+                  .map((s, i) => ({
+                    index: Number.isFinite(s.index) ? Number(s.index) : i + 1,
+                    text: s.text
+                  }))
+              : [],
+            subtitleTimeline: Array.isArray(rawSnap.subtitleTimeline)
+              ? rawSnap.subtitleTimeline
+                  .filter((c) => c && typeof c.text === 'string')
+                  .map((c, i) => ({
+                    index: Number.isFinite(c.index) ? Number(c.index) : i + 1,
+                    startSec: Number(c.startSec) || 0,
+                    endSec: Number(c.endSec) || 0,
+                    text: c.text
+                  }))
+              : [],
+            activeResizeJob:
+              rawSnap.activeResizeJob &&
+              typeof rawSnap.activeResizeJob.resizeJobId === 'string' &&
+              rawSnap.activeResizeJob.resizeJobId.trim() &&
+              nowMs - Number(rawSnap.activeResizeJob.startedAt || 0) < 15 * 60 * 1000
+                ? {
+                    resizeJobId: rawSnap.activeResizeJob.resizeJobId.trim(),
+                    aspectRatio: String(rawSnap.activeResizeJob.aspectRatio || 'original'),
+                    fitMode: rawSnap.activeResizeJob.fitMode === 'crop' ? 'crop' : 'pad',
+                    outputHD: Boolean(rawSnap.activeResizeJob.outputHD),
+                    startedAt: Number(rawSnap.activeResizeJob.startedAt) || nowMs
+                  }
+                : null
+          }
+        : undefined;
     return {
       ...parsed,
       jobId: parsed.jobId.trim(),
       startedAt,
-      status
+      status,
+      completedSnapshot
     };
   } catch {
     try {

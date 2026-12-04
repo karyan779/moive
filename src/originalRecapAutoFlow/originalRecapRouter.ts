@@ -1041,7 +1041,145 @@ export function createOriginalRecapRouter(
     fs.createReadStream(filePath).pipe(res);
   });
 
-  // Post-recap custom Aspect Ratio / Size re-export (fast FFmpeg re-frame, no AI/TTS re-run)
+  interface ResizeExportJobRecord {
+    resizeJobId: string;
+    status: 'running' | 'completed' | 'failed';
+    createdAt: number;
+    updatedAt: number;
+    outputVideoUrl?: string;
+    outW?: number;
+    outH?: number;
+    aspectRatio: ResizeExportAspectRatio;
+    fitMode: FramingFitMode;
+    outputHD: boolean;
+    cached?: boolean;
+    error?: string;
+  }
+
+  const resizeExportJobs = new Map<string, ResizeExportJobRecord>();
+
+  const getResizeJobPath = (resizeJobId: string): string => {
+    const safeId = String(resizeJobId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    return path.join(ORIGINAL_RECAP_WORK_DIR, `${safeId}.resize.json`);
+  };
+
+  const persistResizeJobSnapshot = (rec: ResizeExportJobRecord): void => {
+    try {
+      if (!fs.existsSync(ORIGINAL_RECAP_WORK_DIR)) {
+        fs.mkdirSync(ORIGINAL_RECAP_WORK_DIR, { recursive: true });
+      }
+      const target = getResizeJobPath(rec.resizeJobId);
+      const tmp = `${target}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(rec), 'utf8');
+      fs.renameSync(tmp, target);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const loadResizeJobSnapshot = (resizeJobId: string): ResizeExportJobRecord | undefined => {
+    try {
+      const safeId = String(resizeJobId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!safeId) return undefined;
+      const target = getResizeJobPath(safeId);
+      if (!fs.existsSync(target)) return undefined;
+      const parsed = JSON.parse(fs.readFileSync(target, 'utf8')) as ResizeExportJobRecord;
+      return parsed && parsed.resizeJobId ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const runResizeFfmpegAtomic = async (params: {
+    sourceFilePath: string;
+    destFilePath: string;
+    filterComplex: string;
+    outputLabel: string;
+  }): Promise<void> => {
+    const tmpDestPath = `${params.destFilePath}.${crypto.randomBytes(3).toString('hex')}.part.mp4`;
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-threads',
+          '2',
+          '-i',
+          params.sourceFilePath,
+          '-filter_complex',
+          params.filterComplex,
+          '-map',
+          params.outputLabel,
+          '-map',
+          '0:a?',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '21',
+          '-pix_fmt',
+          'yuv420p',
+          '-threads',
+          '2',
+          '-max_muxing_queue_size',
+          '1024',
+          '-c:a',
+          'copy',
+          '-movflags',
+          '+faststart',
+          tmpDestPath
+        ],
+        { timeout: 240_000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      if (!fs.existsSync(tmpDestPath) || fs.statSync(tmpDestPath).size <= 0) {
+        throw new Error('Resized video export produced empty file.');
+      }
+      fs.renameSync(tmpDestPath, params.destFilePath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpDestPath)) fs.unlinkSync(tmpDestPath);
+      } catch {}
+      throw err;
+    }
+  };
+
+  // Poll async resize export job status (survives browser reloads & prevents HTTP timeouts)
+  router.get('/export-size-status/:resizeJobId', (req, res) => {
+    const id = String(req.params.resizeJobId || '').trim();
+    let rec = resizeExportJobs.get(id);
+    if (!rec) {
+      const disk = loadResizeJobSnapshot(id);
+      if (disk) {
+        if (disk.status === 'running') {
+          disk.status = 'failed';
+          disk.error = 'Server restarted while resizing video. Please tap Apply Size again.';
+          persistResizeJobSnapshot(disk);
+        }
+        resizeExportJobs.set(disk.resizeJobId, disk);
+        rec = disk;
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    if (!rec) {
+      return res.status(404).json({ ok: false, error: 'Resize job not found.' });
+    }
+    return res.json({
+      ok: true,
+      resizeJobId: rec.resizeJobId,
+      status: rec.status,
+      outputVideoUrl: rec.outputVideoUrl,
+      outW: rec.outW,
+      outH: rec.outH,
+      aspectRatio: rec.aspectRatio,
+      fitMode: rec.fitMode,
+      outputHD: rec.outputHD,
+      cached: rec.cached,
+      error: rec.error
+    });
+  });
+
+  // Post-recap custom Aspect Ratio / Size re-export (fast OOM-safe FFmpeg re-frame, no AI/TTS re-run)
   router.post('/export-size', async (req, res) => {
     try {
       const body = (req.body || {}) as {
@@ -1049,6 +1187,7 @@ export function createOriginalRecapRouter(
         aspectRatio?: string;
         fitMode?: string;
         outputHD?: boolean;
+        asyncMode?: boolean;
       };
 
       const rawRatio = String(body.aspectRatio || 'original').trim() as ResizeExportAspectRatio;
@@ -1057,6 +1196,7 @@ export function createOriginalRecapRouter(
       }
       const fitMode: FramingFitMode = body.fitMode === 'crop' ? 'crop' : 'pad';
       const outputHD = Boolean(body.outputHD);
+      const asyncMode = Boolean(body.asyncMode);
 
       const rawFilename = String(body.filename || '').trim();
       const baseName = path.basename(rawFilename);
@@ -1084,6 +1224,7 @@ export function createOriginalRecapRouter(
         const masterFile = path.basename(sourceFilePath);
         return res.json({
           ok: true,
+          status: 'completed',
           outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(masterFile)}`,
           aspectRatio: rawRatio,
           fitMode,
@@ -1127,18 +1268,84 @@ export function createOriginalRecapRouter(
       const stem = path.basename(sourceFilePath, '.mp4');
       const destFileName = `${stem}_size_${plan.tag}.mp4`;
       const destFilePath = path.join(ORIGINAL_RECAP_WORK_DIR, destFileName);
+      const outputVideoUrl = `/api/original-recap/video/${encodeURIComponent(destFileName)}`;
 
       // Reuse already-converted export if present on disk
       if (fs.existsSync(destFilePath) && fs.statSync(destFilePath).size > 1024) {
         return res.json({
           ok: true,
-          outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(destFileName)}`,
+          status: 'completed',
+          outputVideoUrl,
           outW: plan.outW,
           outH: plan.outH,
           aspectRatio: plan.aspectRatio,
           fitMode: plan.fitMode,
           outputHD: plan.outputHD,
           cached: true
+        });
+      }
+
+      // Non-blocking async mode: immediately return a resizeJobId so mobile browsers & proxies never time out
+      if (asyncMode) {
+        const resizeJobId = `resize_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const jobRec: ResizeExportJobRecord = {
+          resizeJobId,
+          status: 'running',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          outW: plan.outW,
+          outH: plan.outH,
+          aspectRatio: plan.aspectRatio,
+          fitMode: plan.fitMode,
+          outputHD: plan.outputHD,
+          cached: false
+        };
+        resizeExportJobs.set(resizeJobId, jobRec);
+        persistResizeJobSnapshot(jobRec);
+
+        void (async () => {
+          try {
+            if (options.resizeExportVideo) {
+              const customOut = await options.resizeExportVideo({
+                sourceFilePath,
+                destFilePath,
+                aspectRatio: plan.aspectRatio,
+                fitMode: plan.fitMode,
+                outputHD: plan.outputHD
+              });
+              jobRec.outW = customOut.outW;
+              jobRec.outH = customOut.outH;
+            } else {
+              await runResizeFfmpegAtomic({
+                sourceFilePath,
+                destFilePath,
+                filterComplex: plan.filterComplex,
+                outputLabel: plan.outputLabel
+              });
+            }
+            jobRec.status = 'completed';
+            jobRec.outputVideoUrl = outputVideoUrl;
+            jobRec.updatedAt = Date.now();
+            persistResizeJobSnapshot(jobRec);
+          } catch (err) {
+            jobRec.status = 'failed';
+            jobRec.error =
+              err instanceof Error ? err.message : 'Failed to resize video for export.';
+            jobRec.updatedAt = Date.now();
+            persistResizeJobSnapshot(jobRec);
+          }
+        })();
+
+        return res.status(202).json({
+          ok: true,
+          async: true,
+          resizeJobId,
+          status: 'running',
+          outW: plan.outW,
+          outH: plan.outH,
+          aspectRatio: plan.aspectRatio,
+          fitMode: plan.fitMode,
+          outputHD: plan.outputHD
         });
       }
 
@@ -1152,7 +1359,8 @@ export function createOriginalRecapRouter(
         });
         return res.json({
           ok: true,
-          outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(destFileName)}`,
+          status: 'completed',
+          outputVideoUrl,
           outW: customOut.outW,
           outH: customOut.outH,
           aspectRatio: plan.aspectRatio,
@@ -1162,42 +1370,17 @@ export function createOriginalRecapRouter(
         });
       }
 
-      await execFileAsync(
-        'ffmpeg',
-        [
-          '-y',
-          '-i',
-          sourceFilePath,
-          '-filter_complex',
-          plan.filterComplex,
-          '-map',
-          plan.outputLabel,
-          '-map',
-          '0:a?',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-crf',
-          '20',
-          '-pix_fmt',
-          'yuv420p',
-          '-c:a',
-          'copy',
-          '-movflags',
-          '+faststart',
-          destFilePath
-        ],
-        { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 }
-      );
-
-      if (!fs.existsSync(destFilePath) || fs.statSync(destFilePath).size <= 0) {
-        return res.status(500).json({ ok: false, error: 'Resized video export produced empty file.' });
-      }
+      await runResizeFfmpegAtomic({
+        sourceFilePath,
+        destFilePath,
+        filterComplex: plan.filterComplex,
+        outputLabel: plan.outputLabel
+      });
 
       return res.json({
         ok: true,
-        outputVideoUrl: `/api/original-recap/video/${encodeURIComponent(destFileName)}`,
+        status: 'completed',
+        outputVideoUrl,
         outW: plan.outW,
         outH: plan.outH,
         aspectRatio: plan.aspectRatio,

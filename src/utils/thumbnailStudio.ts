@@ -1428,10 +1428,12 @@ export function buildThumbnailPrependFfmpegFilter(params: {
   const fps = Math.max(15, Math.min(60, Math.round(params.targetFps || 30)));
   const dur = clampThumbnailIntroDuration(params.introDurationSec);
 
+  const bgW = Math.max(180, Math.floor(w / 4 / 2) * 2);
+  const bgH = Math.max(180, Math.floor(h / 4 / 2) * 2);
   const thumbChain =
     params.fitMode === 'pad'
-      ? `[0:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},boxblur=24:4,setsar=1[tbg];` +
-        `[0:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,setsar=1[tfg];` +
+      ? `[0:v]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=6:2,scale=${w}:${h}:flags=bilinear,setsar=1[tbg];` +
+        `[0:v]scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=bilinear,setsar=1[tfg];` +
         `[tbg][tfg]overlay=(W-w)/2:(H-h)/2,fps=${fps},format=yuv420p,trim=duration=${dur},setpts=PTS-STARTPTS[vthumb]`
       : `[0:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1,fps=${fps},format=yuv420p,trim=duration=${dur},setpts=PTS-STARTPTS[vthumb]`;
 

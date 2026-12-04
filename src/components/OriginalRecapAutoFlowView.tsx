@@ -91,7 +91,9 @@ import {
   clearPersistedDirectorJob,
   loadPersistedDirectorJob,
   savePersistedDirectorJob,
-  type PersistedDirectorJobRecord
+  type PersistedDirectorCompletedSnapshot,
+  type PersistedDirectorJobRecord,
+  type PersistedDirectorResizeJob
 } from '../utils/recapJobPersistence';
 import { formatBytesReadable } from '../utils/r2Direct';
 import { uploadVideoDirect } from '../utils/r2ClientUpload';
@@ -556,7 +558,218 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const userCustomizedSubtitleLangRef = useRef<boolean>(false);
   const runStartedAtRef = useRef<number>(Date.now());
   const activeJobIdRef = useRef<string>('');
+  const completedJobIdRef = useRef<string>('');
   const isMountedRef = useRef<boolean>(true);
+  const resizePollCancelRef = useRef<boolean>(false);
+
+  const buildCompactCompletedSnapshot = (params: {
+    outputVideoUrl: string;
+    baseOutputVideoUrl: string;
+    preThumbOutputVideoUrl?: string;
+    exportAspectRatio: ResizeExportAspectRatio;
+    exportFitMode: FramingFitMode;
+    exportOutputHD: boolean;
+    appliedExportKey: string;
+    appliedExportDims: { outW?: number; outH?: number } | null;
+    resultObj: OriginalRecapResult | null;
+    activeResizeJob?: PersistedDirectorResizeJob | null;
+  }): PersistedDirectorCompletedSnapshot => {
+    const rawSentences = Array.isArray(params.resultObj?.sentences)
+      ? params.resultObj!.sentences
+      : [];
+    const rawSubs = Array.isArray(params.resultObj?.subtitleTimeline)
+      ? params.resultObj!.subtitleTimeline
+      : [];
+    return {
+      outputVideoUrl: params.outputVideoUrl,
+      baseOutputVideoUrl: params.baseOutputVideoUrl || params.outputVideoUrl,
+      preThumbOutputVideoUrl: params.preThumbOutputVideoUrl || '',
+      exportAspectRatio: params.exportAspectRatio,
+      exportFitMode: params.exportFitMode,
+      exportOutputHD: params.exportOutputHD,
+      appliedExportKey: params.appliedExportKey,
+      appliedExportDims:
+        params.appliedExportDims?.outW && params.appliedExportDims?.outH
+          ? {
+              outW: params.appliedExportDims.outW,
+              outH: params.appliedExportDims.outH
+            }
+          : null,
+      title: params.resultObj?.title || '',
+      masterSummary: params.resultObj?.masterSummary || '',
+      sentences: rawSentences.map((s, idx) => ({
+        index: typeof s === 'object' && s && Number.isFinite(s.index) ? s.index : idx + 1,
+        text: typeof s === 'string' ? s : String(s?.text || '')
+      })),
+      subtitleTimeline: rawSubs.map((c, idx) => ({
+        index: Number.isFinite(c?.sentenceIndex) ? c.sentenceIndex : idx + 1,
+        startSec: Number(c?.startSec) || 0,
+        endSec: Number(c?.endSec) || 0,
+        text: String(c?.text || '')
+      })),
+      activeResizeJob: params.activeResizeJob ?? null
+    };
+  };
+
+  const persistCompletedDirectorSnapshot = (
+    overrides?: Partial<PersistedDirectorCompletedSnapshot>
+  ) => {
+    const existing = loadPersistedDirectorJob();
+    const jobId = completedJobIdRef.current || activeJobIdRef.current || existing?.jobId || '';
+    const finalOutUrl = overrides?.outputVideoUrl ?? outputVideoUrl;
+    if (!jobId || !finalOutUrl) return;
+    const baseSnap = buildCompactCompletedSnapshot({
+      outputVideoUrl: finalOutUrl,
+      baseOutputVideoUrl: overrides?.baseOutputVideoUrl ?? (baseOutputVideoUrl || finalOutUrl),
+      preThumbOutputVideoUrl: overrides?.preThumbOutputVideoUrl ?? preThumbOutputVideoUrl,
+      exportAspectRatio:
+        (overrides?.exportAspectRatio as ResizeExportAspectRatio | undefined) ?? exportAspectRatio,
+      exportFitMode: overrides?.exportFitMode ?? exportFitMode,
+      exportOutputHD: overrides?.exportOutputHD ?? exportOutputHD,
+      appliedExportKey: overrides?.appliedExportKey ?? appliedExportKey,
+      appliedExportDims:
+        overrides && 'appliedExportDims' in overrides
+          ? overrides.appliedExportDims ?? null
+          : appliedExportDims,
+      resultObj: result,
+      activeResizeJob:
+        overrides && 'activeResizeJob' in overrides
+          ? overrides.activeResizeJob
+          : existing?.completedSnapshot?.activeResizeJob ?? null
+    });
+    savePersistedDirectorJob({
+      jobId,
+      startedAt: existing?.startedAt || runStartedAtRef.current,
+      status: 'completed',
+      fileName: existing?.fileName || selectedVideoFile?.name,
+      category: existing?.category || category,
+      targetLanguage: existing?.targetLanguage || targetLanguage,
+      subtitleLanguage: existing?.subtitleLanguage || subtitleLanguage,
+      aspectRatio: existing?.aspectRatio || aspectRatio,
+      completedSnapshot: {
+        ...baseSnap,
+        ...overrides
+      }
+    });
+  };
+
+  const buildRestoredResultFromSnapshot = (
+    snap: PersistedDirectorCompletedSnapshot
+  ): OriginalRecapResult => ({
+    success: true,
+    title: snap.title || 'Pro Director Recap',
+    masterSummary: snap.masterSummary || '',
+    sentences: (snap.sentences || []).map((s, idx) => ({
+      index: Number.isFinite(s.index) ? s.index : idx + 1,
+      text: s.text || '',
+      refSec: 0,
+      visualHint: ''
+    })),
+    sceneMatches: [],
+    voiceoverTimeline: [],
+    audioMix: {},
+    subtitleTimeline: (snap.subtitleTimeline || []).map((c, idx) => ({
+      sentenceIndex: Number.isFinite(c.index) ? c.index : idx + 1,
+      startSec: Number(c.startSec) || 0,
+      endSec: Number(c.endSec) || 0,
+      text: c.text || ''
+    })),
+    outputVideo: snap.outputVideoUrl,
+    warnings: []
+  });
+
+  const pollResizeExportJob = async (
+    resizeJobId: string,
+    targetRatio: ResizeExportAspectRatio,
+    targetFit: FramingFitMode,
+    targetHD: boolean
+  ): Promise<string | null> => {
+    const desiredKey = `${targetRatio}|${targetFit}|${targetHD}`;
+    resizePollCancelRef.current = false;
+    setExportSizeError('');
+    setIsExportingSize(true);
+    try {
+      const deadline = Date.now() + 260_000;
+      while (isMountedRef.current && !resizePollCancelRef.current && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1200));
+        if (!isMountedRef.current || resizePollCancelRef.current) return null;
+        try {
+          const stRes = await fetch(
+            `/api/original-recap/export-size-status/${encodeURIComponent(resizeJobId)}`,
+            { cache: 'no-store' }
+          );
+          if (stRes.status === 404) {
+            throw new Error(
+              uiLang === 'my'
+                ? 'Size ပြောင်းသည့်လုပ်ငန်း မတွေ့တော့ပါ။ ထပ်မံနှိပ်ပေးပါ။'
+                : 'Resize job expired. Please tap Apply Size again.'
+            );
+          }
+          const stData = await parseJsonResponseSafe<{
+            ok?: boolean;
+            status?: 'running' | 'completed' | 'failed';
+            outputVideoUrl?: string;
+            outW?: number;
+            outH?: number;
+            error?: string;
+          }>(stRes);
+          if (!stData?.ok) continue;
+          if (stData.status === 'completed' && stData.outputVideoUrl) {
+            const dims =
+              stData.outW && stData.outH
+                ? { outW: stData.outW, outH: stData.outH }
+                : null;
+            setPreThumbOutputVideoUrl('');
+            setOutputVideoUrl(stData.outputVideoUrl);
+            setExportAspectRatio(targetRatio);
+            setExportFitMode(targetFit);
+            setExportOutputHD(targetHD);
+            setAppliedExportKey(desiredKey);
+            setAppliedExportDims(dims);
+            persistCompletedDirectorSnapshot({
+              outputVideoUrl: stData.outputVideoUrl,
+              preThumbOutputVideoUrl: '',
+              exportAspectRatio: targetRatio,
+              exportFitMode: targetFit,
+              exportOutputHD: targetHD,
+              appliedExportKey: desiredKey,
+              appliedExportDims: dims,
+              activeResizeJob: null
+            });
+            return stData.outputVideoUrl;
+          }
+          if (stData.status === 'failed') {
+            throw new Error(stData.error || 'Failed to resize video.');
+          }
+        } catch (innerErr) {
+          if (innerErr instanceof Error && !innerErr.message.includes('Failed to fetch')) {
+            throw innerErr;
+          }
+        }
+      }
+      throw new Error(
+        uiLang === 'my'
+          ? 'Video Size ပြောင်းချိန် ကြာမြင့်နေပါသည်။ ထပ်မံစမ်းကြည့်ပေးပါ။'
+          : 'Video resize timed out. Please try again.'
+      );
+    } catch (err) {
+      persistCompletedDirectorSnapshot({ activeResizeJob: null });
+      if (isMountedRef.current) {
+        setExportSizeError(
+          err instanceof Error
+            ? err.message
+            : uiLang === 'my'
+              ? 'ဗီဒီယို Size ပြောင်းရာတွင် အမှားဖြစ်သွားပါသည်။'
+              : 'Failed to change video size.'
+        );
+      }
+      return null;
+    } finally {
+      if (isMountedRef.current) {
+        setIsExportingSize(false);
+      }
+    }
+  };
 
   const startPollingDirectorJob = (
     jobId: string,
@@ -579,7 +792,11 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
             pollTimerRef.current = null;
           }
           activeJobIdRef.current = '';
-          clearPersistedDirectorJob();
+          // Never wipe an already-hydrated completed snapshot when server status Map resets
+          const persisted = loadPersistedDirectorJob();
+          if (!persisted?.completedSnapshot?.outputVideoUrl) {
+            clearPersistedDirectorJob();
+          }
           if (isMountedRef.current) {
             setIsRunning(false);
             setIsPaused(false);
@@ -637,8 +854,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
             setResult(stData.result);
           }
           if (stData.outputVideoUrl) {
+            completedJobIdRef.current = jobId;
             setOutputVideoUrl(stData.outputVideoUrl);
             setBaseOutputVideoUrl(stData.outputVideoUrl);
+            setPreThumbOutputVideoUrl('');
             setExportAspectRatio('original');
             setExportFitMode('pad');
             setExportOutputHD(false);
@@ -653,7 +872,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
             clearPersistedDirectorJob();
             setStages(ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })));
           } else {
-            if (stData.result && stData.result.sentences && stData.result.sentences.length > 0) {
+            if (stData.result && Array.isArray(stData.result.sentences) && stData.result.sentences.length > 0) {
               const activeCtx = seriesContinuityRef.current;
               const completedPartNum = activeCtx ? activeCtx.partNumber : 1;
               const storyMeta = latestStoryMetaRef.current;
@@ -670,6 +889,8 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
               setLastCompletedContinuity(nextPartSnap);
               savePersistedSeriesContext(DIRECTOR_LAST_COMPLETED_PART_KEY, nextPartSnap);
             }
+            const finalUrl = stData.outputVideoUrl || '';
+            completedJobIdRef.current = jobId;
             savePersistedDirectorJob({
               jobId,
               startedAt: meta?.startedAt || runStartedAtRef.current,
@@ -678,7 +899,21 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
               category: meta?.category,
               targetLanguage: meta?.targetLanguage,
               subtitleLanguage: meta?.subtitleLanguage,
-              aspectRatio: meta?.aspectRatio
+              aspectRatio: meta?.aspectRatio,
+              completedSnapshot: finalUrl
+                ? buildCompactCompletedSnapshot({
+                    outputVideoUrl: finalUrl,
+                    baseOutputVideoUrl: finalUrl,
+                    preThumbOutputVideoUrl: '',
+                    exportAspectRatio: 'original',
+                    exportFitMode: 'pad',
+                    exportOutputHD: false,
+                    appliedExportKey: 'original|pad|false',
+                    appliedExportDims: null,
+                    resultObj: stData.result || null,
+                    activeResizeJob: null
+                  })
+                : undefined
             });
             playUiSound('toggleOn');
           }
@@ -696,22 +931,53 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
 
   useEffect(() => {
     isMountedRef.current = true;
+    resizePollCancelRef.current = false;
     const saved = loadPersistedDirectorJob();
     if (saved) {
       if (saved.aspectRatio) setAspectRatio(saved.aspectRatio);
       if (saved.targetLanguage) setTargetLanguage(saved.targetLanguage);
       if (saved.subtitleLanguage) setSubtitleLanguage(saved.subtitleLanguage);
       runStartedAtRef.current = saved.startedAt;
-      if (saved.status === 'running') {
-        setIsRunning(true);
-        setElapsedSec(Math.max(0, Math.floor((Date.now() - saved.startedAt) / 1000)));
-        setUploadProgressText('');
+      if (saved.status === 'completed' && saved.completedSnapshot?.outputVideoUrl) {
+        const snap = saved.completedSnapshot;
+        completedJobIdRef.current = saved.jobId;
+        setStages(ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'completed' })));
+        setResult(buildRestoredResultFromSnapshot(snap));
+        setOutputVideoUrl(snap.outputVideoUrl);
+        setBaseOutputVideoUrl(snap.baseOutputVideoUrl || snap.outputVideoUrl);
+        setPreThumbOutputVideoUrl(snap.preThumbOutputVideoUrl || '');
+        const restoredRatio = (snap.exportAspectRatio || 'original') as ResizeExportAspectRatio;
+        const restoredFit: FramingFitMode = snap.exportFitMode === 'crop' ? 'crop' : 'pad';
+        const restoredHd = Boolean(snap.exportOutputHD);
+        setExportAspectRatio(restoredRatio);
+        setExportFitMode(restoredFit);
+        setExportOutputHD(restoredHd);
+        setAppliedExportKey(
+          snap.appliedExportKey || `${restoredRatio}|${restoredFit}|${restoredHd}`
+        );
+        setAppliedExportDims(snap.appliedExportDims || null);
+        if (snap.activeResizeJob?.resizeJobId) {
+          const rj = snap.activeResizeJob;
+          void pollResizeExportJob(
+            rj.resizeJobId,
+            (rj.aspectRatio || 'original') as ResizeExportAspectRatio,
+            rj.fitMode === 'crop' ? 'crop' : 'pad',
+            Boolean(rj.outputHD)
+          );
+        }
+      } else {
+        if (saved.status === 'running') {
+          setIsRunning(true);
+          setElapsedSec(Math.max(0, Math.floor((Date.now() - saved.startedAt) / 1000)));
+          setUploadProgressText('');
+        }
+        startPollingDirectorJob(saved.jobId, saved);
       }
-      startPollingDirectorJob(saved.jobId, saved);
     }
 
     return () => {
       isMountedRef.current = false;
+      resizePollCancelRef.current = true;
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
       if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
       if (voicePreviewAudioRef.current) {
@@ -980,7 +1246,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const handleRemoveSelectedVideo = () => {
     playUiSound('tap');
     activeJobIdRef.current = '';
+    completedJobIdRef.current = '';
+    resizePollCancelRef.current = true;
     setIsPaused(false);
+    setIsExportingSize(false);
     setWorkerProgress(null);
     clearPersistedDirectorJob();
     if (videoPreviewUrlRef.current) {
@@ -997,6 +1266,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     setResult(null);
     setOutputVideoUrl('');
     setBaseOutputVideoUrl('');
+    setPreThumbOutputVideoUrl('');
     setExportSizeError('');
     setAppliedExportDims(null);
     setAppliedExportKey('original|pad|false');
@@ -1011,12 +1281,16 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const handleResetProgressView = () => {
     playUiSound('tap');
     activeJobIdRef.current = '';
+    completedJobIdRef.current = '';
+    resizePollCancelRef.current = true;
     setIsPaused(false);
+    setIsExportingSize(false);
     setWorkerProgress(null);
     clearPersistedDirectorJob();
     setResult(null);
     setOutputVideoUrl('');
     setBaseOutputVideoUrl('');
+    setPreThumbOutputVideoUrl('');
     setExportSizeError('');
     setAppliedExportDims(null);
     setAppliedExportKey('original|pad|false');
@@ -1042,7 +1316,10 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
 
     if (clearVideoForNextPart) {
       activeJobIdRef.current = '';
+      completedJobIdRef.current = '';
+      resizePollCancelRef.current = true;
       setIsPaused(false);
+      setIsExportingSize(false);
       setWorkerProgress(null);
       clearPersistedDirectorJob();
       if (videoPreviewUrlRef.current) {
@@ -1059,6 +1336,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
       setResult(null);
       setOutputVideoUrl('');
       setBaseOutputVideoUrl('');
+      setPreThumbOutputVideoUrl('');
       setExportSizeError('');
       setAppliedExportDims(null);
       setAppliedExportKey('original|pad|false');
@@ -1472,25 +1750,59 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
           filename,
           aspectRatio: targetRatio,
           fitMode: targetFit,
-          outputHD: targetHD
+          outputHD: targetHD,
+          asyncMode: true
         })
       });
-      const data = (await resp.json()) as {
+      const data = await parseJsonResponseSafe<{
         ok?: boolean;
+        async?: boolean;
+        resizeJobId?: string;
+        status?: 'running' | 'completed' | 'failed';
         outputVideoUrl?: string;
         outW?: number;
         outH?: number;
         error?: string;
-      };
-      if (!resp.ok || !data?.ok || !data.outputVideoUrl) {
+      }>(resp);
+
+      if (!resp.ok || !data?.ok) {
         throw new Error(data?.error || 'Failed to resize video.');
       }
+
+      // Non-blocking async resize job: save resizeJobId so even a page reload resumes cleanly!
+      if (data.async && data.resizeJobId) {
+        persistCompletedDirectorSnapshot({
+          activeResizeJob: {
+            resizeJobId: data.resizeJobId,
+            aspectRatio: targetRatio,
+            fitMode: targetFit,
+            outputHD: targetHD,
+            startedAt: Date.now()
+          }
+        });
+        return await pollResizeExportJob(data.resizeJobId, targetRatio, targetFit, targetHD);
+      }
+
+      if (!data.outputVideoUrl) {
+        throw new Error(data.error || 'Failed to resize video.');
+      }
+
+      const dims = data.outW && data.outH ? { outW: data.outW, outH: data.outH } : null;
       setPreThumbOutputVideoUrl('');
       setOutputVideoUrl(data.outputVideoUrl);
       setAppliedExportKey(desiredKey);
-      setAppliedExportDims(
-        data.outW && data.outH ? { outW: data.outW, outH: data.outH } : null
-      );
+      setAppliedExportDims(dims);
+      persistCompletedDirectorSnapshot({
+        outputVideoUrl: data.outputVideoUrl,
+        preThumbOutputVideoUrl: '',
+        exportAspectRatio: targetRatio,
+        exportFitMode: targetFit,
+        exportOutputHD: targetHD,
+        appliedExportKey: desiredKey,
+        appliedExportDims: dims,
+        activeResizeJob: null
+      });
+      setIsExportingSize(false);
       return data.outputVideoUrl;
     } catch (err) {
       setExportSizeError(
@@ -1500,9 +1812,8 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
             ? 'ဗီဒီယို Size ပြောင်းရာတွင် အမှားဖြစ်သွားပါသည်။'
             : 'Failed to change video size.'
       );
-      return null;
-    } finally {
       setIsExportingSize(false);
+      return null;
     }
   };
 
@@ -1940,7 +2251,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       </span>
                     </button>
                   )}
-                  {result.subtitleTimeline.length > 0 && (
+                  {Array.isArray(result.subtitleTimeline) && result.subtitleTimeline.length > 0 && (
                     <button
                       type="button"
                       onClick={handleDownloadSrt}
@@ -1950,7 +2261,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       <span>Export .SRT</span>
                     </button>
                   )}
-                  {result.sentences.length > 0 && (
+                  {Array.isArray(result.sentences) && result.sentences.length > 0 && (
                     <button
                       type="button"
                       onClick={handleCopyScript}
@@ -1972,39 +2283,50 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       </span>
                     </button>
                   )}
-                  {result.sentences.length > 0 && (
-                    <button
-                      type="button"
-                      data-testid="director-continue-next-part-btn"
-                      onClick={handleContinueNextPartFromResult}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-teal-500/50 bg-teal-500/10 hover:bg-teal-500/20 px-3.5 py-2 text-xs font-bold text-teal-700 dark:text-teal-300 transition-colors cursor-pointer"
-                    >
-                      <ArrowRight className="size-3.5" />
-                      <span>
-                        {uiLang === 'my'
-                          ? `Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} ဆက်လုပ်မည်`
-                          : `Continue Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1}`}
-                      </span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    data-testid="director-continue-next-part-btn"
+                    onClick={handleContinueNextPartFromResult}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-teal-500/50 bg-teal-500/10 hover:bg-teal-500/20 px-3.5 py-2 text-xs font-bold text-teal-700 dark:text-teal-300 transition-colors cursor-pointer"
+                  >
+                    <ArrowRight className="size-3.5" />
+                    <span>
+                      {uiLang === 'my'
+                        ? `Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} ဆက်လုပ်မည်`
+                        : `Continue Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1}`}
+                    </span>
+                  </button>
                 </div>
 
                 {mp4DownloadError && (
                   <p className="text-xs text-red-600 dark:text-red-400">{mp4DownloadError}</p>
                 )}
 
-                {outputVideoUrl && (
+                {(outputVideoUrl || baseOutputVideoUrl) && (
                   <PostRecapThumbnailCoverPanel
                     uiLang={uiLang}
-                    baseVideoUrl={preThumbOutputVideoUrl || outputVideoUrl}
+                    baseVideoUrl={preThumbOutputVideoUrl || outputVideoUrl || baseOutputVideoUrl}
                     videoAspectRatio={exportAspectRatio === 'original' ? aspectRatio : exportAspectRatio}
-                    scriptText={result.sentences.join(' ') || result.masterSummary || ''}
-                    cues={result.subtitleTimeline.map((c) => ({ text: c.text }))}
+                    scriptText={
+                      (Array.isArray(result.sentences)
+                        ? result.sentences
+                            .map((s) => (typeof s === 'string' ? s : s?.text || ''))
+                            .filter(Boolean)
+                            .join(' ')
+                        : '') ||
+                      result.masterSummary ||
+                      ''
+                    }
+                    cues={
+                      Array.isArray(result.subtitleTimeline)
+                        ? result.subtitleTimeline.map((c) => ({ text: c?.text || '' }))
+                        : []
+                    }
                     initialTitle={result.title || ''}
                     initialPartNumber={seriesContinuity ? seriesContinuity.partNumber : 1}
                     targetLanguage={targetLanguage}
                     videoDurationSec={
-                      result.subtitleTimeline.length > 0
+                      Array.isArray(result.subtitleTimeline) && result.subtitleTimeline.length > 0
                         ? result.subtitleTimeline[result.subtitleTimeline.length - 1]?.endSec || 30
                         : 30
                     }
@@ -2012,18 +2334,36 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                     modeTag="pro_director"
                     variant="inline"
                     onMergedVideoReady={(mergedUrl, meta) => {
-                      if (!preThumbOutputVideoUrl) {
+                      const savedPreThumb = preThumbOutputVideoUrl || outputVideoUrl;
+                      if (!preThumbOutputVideoUrl && outputVideoUrl) {
                         setPreThumbOutputVideoUrl(outputVideoUrl);
                       }
                       setOutputVideoUrl(mergedUrl);
+                      const nextDims =
+                        meta?.width && meta?.height
+                          ? { outW: meta.width, outH: meta.height }
+                          : appliedExportDims;
                       if (meta?.width && meta?.height) {
                         setAppliedExportDims({ outW: meta.width, outH: meta.height });
                       }
+                      persistCompletedDirectorSnapshot({
+                        outputVideoUrl: mergedUrl,
+                        preThumbOutputVideoUrl: savedPreThumb,
+                        appliedExportDims:
+                          nextDims?.outW && nextDims?.outH
+                            ? { outW: nextDims.outW, outH: nextDims.outH }
+                            : null
+                      });
                     }}
                     onRevertToBaseVideo={() => {
                       if (preThumbOutputVideoUrl) {
-                        setOutputVideoUrl(preThumbOutputVideoUrl);
+                        const revertedUrl = preThumbOutputVideoUrl;
+                        setOutputVideoUrl(revertedUrl);
                         setPreThumbOutputVideoUrl('');
+                        persistCompletedDirectorSnapshot({
+                          outputVideoUrl: revertedUrl,
+                          preThumbOutputVideoUrl: ''
+                        });
                       }
                     }}
                   />
@@ -2129,29 +2469,81 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
             )}
           </section>
 
-          {/* CONTROLS COLUMN (5 cols on desktop, below video on mobile): Collapses cleanly once recap completes so Thumbnail Cover workspace stays uncluttered */}
+          {/* CONTROLS COLUMN (5 cols on desktop, below video on mobile): Always keeps Part-by-Part Recap visible even after completion */}
           <section aria-label="Pro Director Studio Controls" className="lg:col-span-5 min-w-0 space-y-4">
             {result && !isRunning && !showSetupAfterResult ? (
-              <div className="rounded-2xl border border-stone-200/90 dark:border-slate-800/80 bg-white dark:bg-[#0D1117] p-4">
-                <button
-                  type="button"
-                  data-testid="director-expand-setup-after-result-btn"
-                  onClick={() => {
-                    playUiSound('select');
-                    setShowSetupAfterResult(true);
-                  }}
-                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] px-3.5 py-2.5 text-left text-xs font-bold text-stone-800 dark:text-slate-100 hover:border-amber-500/70 transition-colors cursor-pointer"
+              <div className="space-y-3">
+                {/* Always-visible Part-by-Part Recap Continuity Card so Part 1 -> Part 2 never disappears after completion or reload */}
+                <div
+                  data-testid="director-completed-series-continuity-card"
+                  className="rounded-2xl border border-teal-500/35 bg-white dark:bg-[#0D1117] p-4 space-y-3"
                 >
-                  <span className="flex items-center gap-2">
-                    <Sliders className="size-4 text-amber-500 shrink-0" />
-                    <span>
-                      {uiLang === 'my'
-                        ? 'Recap အသစ်အတွက် ချိန်ညှိမှုများ ဖွင့်မည် (ဇာတ်ညွှန်း · Filter · စာတန်းထိုး)'
-                        : 'Open Setup Settings for Next Recap (Story · Filters · Subtitles)'}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <Link2 className="size-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                        <h3 className="text-xs font-extrabold text-stone-900 dark:text-white">
+                          {uiLang === 'my'
+                            ? 'အပိုင်းဆက် Recap လုပ်ရန် (Part 1 → Part 2)'
+                            : 'Part-by-Part Recap Continuity (Part 1 → Part 2)'}
+                        </h3>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-stone-500 dark:text-slate-400">
+                        {uiLang === 'my'
+                          ? `လက်ရှိပြီးဆုံးထားသော Part ${seriesContinuity ? seriesContinuity.partNumber : 1} ၏ စကားပြောဟန်နှင့် ဇာတ်ကောင်အမည်အတိုင်း Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} ဗီဒီယိုကို တိုက်ရိုက်ဆက်လုပ်နိုင်ပါသည်။`
+                          : `Continue directly into Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} with the exact same narrator phrasing and character names from Part ${seriesContinuity ? seriesContinuity.partNumber : 1}.`}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="director-side-continue-next-part-btn"
+                      onClick={handleContinueNextPartFromResult}
+                      className="inline-flex flex-1 min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-teal-600 hover:bg-teal-500 px-3.5 py-2 text-xs font-extrabold text-white transition-colors cursor-pointer"
+                    >
+                      <ArrowRight className="size-3.5" />
+                      <span>
+                        {uiLang === 'my'
+                          ? `Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} ဗီဒီယို ဆက်လုပ်မည်`
+                          : `Start Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} Video`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playUiSound('select');
+                        setShowSetupAfterResult(true);
+                        setActiveSettingsTab('story');
+                      }}
+                      className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-[#111722] px-3 py-2 text-[11px] font-bold text-stone-700 dark:text-slate-200 hover:border-amber-500/70 transition-colors cursor-pointer"
+                    >
+                      <span>{uiLang === 'my' ? 'Part ချိန်ညှိမည်' : 'Part Settings'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-stone-200/90 dark:border-slate-800/80 bg-white dark:bg-[#0D1117] p-4">
+                  <button
+                    type="button"
+                    data-testid="director-expand-setup-after-result-btn"
+                    onClick={() => {
+                      playUiSound('select');
+                      setShowSetupAfterResult(true);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] px-3.5 py-2.5 text-left text-xs font-bold text-stone-800 dark:text-slate-100 hover:border-amber-500/70 transition-colors cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Sliders className="size-4 text-amber-500 shrink-0" />
+                      <span>
+                        {uiLang === 'my'
+                          ? 'Recap အသစ်အတွက် ချိန်ညှိမှုများ ဖွင့်မည် (ဇာတ်ညွှန်း · Filter · စာတန်းထိုး)'
+                          : 'Open Setup Settings for Next Recap (Story · Filters · Subtitles)'}
+                      </span>
                     </span>
-                  </span>
-                  <ChevronDown className="size-4 text-stone-400 shrink-0" />
-                </button>
+                    <ChevronDown className="size-4 text-stone-400 shrink-0" />
+                  </button>
+                </div>
               </div>
             ) : (
             <>

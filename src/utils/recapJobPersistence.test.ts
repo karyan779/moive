@@ -96,3 +96,65 @@ test('Recap Studio job persistence isolates Free Mode vs Credit Mode keys and su
   clearPersistedRecapStudioJob(true, store);
   assert.equal(loadPersistedRecapStudioJob(true, store, now + 5000), null);
 });
+
+test('Pro Director completedSnapshot preserves resized video, Thumbnail state, script, and activeResizeJob across reloads', () => {
+  const store = createMemoryStorage();
+  const now = 1_700_000_000_000;
+
+  savePersistedDirectorJob(
+    {
+      jobId: 'orig_done_777',
+      startedAt: now,
+      status: 'completed',
+      aspectRatio: '9:16',
+      completedSnapshot: {
+        outputVideoUrl: '/api/original-recap/video/orig_done_777_size_16x9_pad_720p.mp4',
+        baseOutputVideoUrl: '/api/original-recap/video/orig_done_777.mp4',
+        preThumbOutputVideoUrl: '',
+        exportAspectRatio: '16:9',
+        exportFitMode: 'pad',
+        exportOutputHD: false,
+        appliedExportKey: '16:9|pad|false',
+        appliedExportDims: { outW: 1280, outH: 720 },
+        title: 'ညသန်းခေါင်အိမ်ကြီး',
+        masterSummary: 'အိမ်ကြီးထဲက လျှို့ဝှက်ချက်အကြောင်း',
+        sentences: [{ index: 1, text: 'ပထမအခန်းမှာ မင်းသားက အိမ်ကြီးထဲ ဝင်သွားပါတယ်။' }],
+        subtitleTimeline: [
+          { index: 1, startSec: 0, endSec: 4.5, text: 'ပထမအခန်းမှာ မင်းသားက အိမ်ကြီးထဲ ဝင်သွားပါတယ်။' }
+        ],
+        activeResizeJob: {
+          resizeJobId: 'resize_12345_abcd',
+          aspectRatio: '1:1',
+          fitMode: 'crop',
+          outputHD: true,
+          startedAt: now + 10_000
+        }
+      }
+    },
+    store
+  );
+
+  const loaded = loadPersistedDirectorJob(store, now + 20_000);
+  assert.ok(loaded);
+  assert.equal(loaded.status, 'completed');
+  assert.ok(loaded.completedSnapshot);
+  assert.equal(
+    loaded.completedSnapshot.outputVideoUrl,
+    '/api/original-recap/video/orig_done_777_size_16x9_pad_720p.mp4'
+  );
+  assert.equal(loaded.completedSnapshot.baseOutputVideoUrl, '/api/original-recap/video/orig_done_777.mp4');
+  assert.equal(loaded.completedSnapshot.appliedExportDims?.outW, 1280);
+  assert.equal(loaded.completedSnapshot.appliedExportDims?.outH, 720);
+  assert.equal(loaded.completedSnapshot.sentences?.length, 1);
+  assert.equal(loaded.completedSnapshot.activeResizeJob?.resizeJobId, 'resize_12345_abcd');
+
+  // After 16 minutes, stale activeResizeJob is automatically dropped while completedSnapshot stays intact!
+  const laterLoaded = loadPersistedDirectorJob(store, now + 17 * 60 * 1000);
+  assert.ok(laterLoaded?.completedSnapshot);
+  assert.equal(laterLoaded.completedSnapshot.activeResizeJob, null);
+  assert.equal(
+    laterLoaded.completedSnapshot.outputVideoUrl,
+    '/api/original-recap/video/orig_done_777_size_16x9_pad_720p.mp4'
+  );
+});
+

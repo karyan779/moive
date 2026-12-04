@@ -7289,14 +7289,18 @@ Strict Video-Scan & Title Rules:
         ffArgs.push('-map', audioMap);
       }
       ffArgs.push(
+        '-threads',
+        '2',
         '-c:v',
         'libx264',
         '-preset',
-        'fast',
+        'veryfast',
         '-crf',
         '20',
         '-pix_fmt',
         'yuv420p',
+        '-max_muxing_queue_size',
+        '1024',
         '-movflags',
         '+faststart'
       );
@@ -7307,7 +7311,7 @@ Strict Video-Scan & Title Rules:
       }
       ffArgs.push(outVideoPath);
 
-      await execFileAsync('ffmpeg', ffArgs, { timeout: 240_000 });
+      await execFileAsync('ffmpeg', ffArgs, { timeout: 240_000, maxBuffer: 16 * 1024 * 1024 });
 
       if (!fs.existsSync(outVideoPath) || fs.statSync(outVideoPath).size < 1024) {
         throw new Error('Merged thumbnail MP4 output was empty.');

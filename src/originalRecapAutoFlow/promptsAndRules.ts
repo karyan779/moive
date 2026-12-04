@@ -893,10 +893,14 @@ export function buildOriginalRecapResizeExportPlan(params: {
   } else if (fitMode === 'crop') {
     filterComplex = `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1[vout]`;
   } else {
+    // Downscale the background branch 4x before boxblur so 720p/1080p blur-pad uses ~16x less RAM & CPU
+    // and never triggers container OOM restarts during post-recap video resizing.
+    const bgW = Math.max(180, Math.floor(outW / 4 / 2) * 2);
+    const bgH = Math.max(180, Math.floor(outH / 4 / 2) * 2);
     filterComplex = [
       `[0:v]split=2[vbg_in][vfg_in]`,
-      `[vbg_in]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:2,eq=brightness=-0.08:saturation=0.85[vbg_blur]`,
-      `[vfg_in]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[vfg_scaled]`,
+      `[vbg_in]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=6:2,eq=brightness=-0.08:saturation=0.85,scale=${outW}:${outH}:flags=bilinear[vbg_blur]`,
+      `[vfg_in]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=bilinear[vfg_scaled]`,
       `[vbg_blur][vfg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]`
     ].join(';');
   }
