@@ -37,6 +37,10 @@ import {
   computeVisualClipSyncPlan,
   buildAtempoFilterChain,
   estimateSpeechDurationSec,
+  isOriginalTargetLength,
+  buildOriginalFullDurationPlan,
+  buildOriginalClipTimingFilter,
+  buildOriginalContiguousSceneMatches,
   buildAudioMixFilterGraph,
   computeMaxVisualCharsForFrame,
   buildSubtitleTimeline,
@@ -1157,7 +1161,8 @@ export async function runOriginalRecapWorkers(
         let validated = validateGeneratedSentences(parsed, probe.durationSec, params.targetLanguage);
         warnings.push(...validated.warnings);
 
-        const minExpandThreshold = Math.floor(bounds.minSentences * 0.85);
+        const isOriginalModeLocal = isOriginalTargetLength(params.targetLength);
+        const minExpandThreshold = Math.floor(bounds.minSentences * (isOriginalModeLocal ? 0.88 : 0.85));
         const initialEstSec = validated.sentences.reduce(
           (sum, s) => sum + estimateSpeechDurationSec(s.text, params.targetLanguage),
           0
@@ -1194,9 +1199,13 @@ Rewrite a tighter chronological recap covering the ENTIRE ${probe.durationSec.to
           }
         } else if (
           params.minSentences === undefined &&
-          probe.durationSec >= 45 &&
-          validated.sentences.length >= 6 &&
-          validated.sentences.length < minExpandThreshold
+          ((isOriginalModeLocal &&
+            (validated.sentences.length < minExpandThreshold ||
+              initialEstSec < bounds.targetDurationSec * 0.8)) ||
+            (!isOriginalModeLocal &&
+              probe.durationSec >= 45 &&
+              validated.sentences.length >= 6 &&
+              validated.sentences.length < minExpandThreshold))
         ) {
           try {
             const expandPrompt = `${stage4Prompt}
@@ -1421,6 +1430,25 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
     });
     params.controller?._attachManager(sceneMatchManager);
 
+    const isOriginalMode = isOriginalTargetLength(params.targetLength);
+    let orderedMatches: SceneMatchResult[] = [];
+
+    if (isOriginalMode) {
+      orderedMatches = buildOriginalContiguousSceneMatches(polishedSentences, probe.durationSec);
+      workerStats.sceneMatch = {
+        stage: 'SCENE_MATCH',
+        concurrencyLimit: sceneMatchLimit,
+        peakActiveWorkers: 1,
+        total: orderedMatches.length,
+        completed: orderedMatches.length,
+        failed: 0,
+        cancelled: 0,
+        skipped: 0,
+        retries: 0,
+        totalDurationMs: 0
+      };
+      params.controller?._attachManager(null);
+    } else {
     // Pre-detect shot cuts per active window batch cleanly
     const shotCutsByChunk = new Map<number, number[]>();
     for (const wc of windowCorridors) {
@@ -1670,7 +1698,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
 
     // Final global post-merge validation & strict sorting by sentenceIndex
     const acceptedRangesFinal: TimeRange[] = [];
-    const orderedMatches: SceneMatchResult[] = polishedSentences
+    orderedMatches = polishedSentences
       .slice()
       .sort((a, b) => a.index - b.index)
       .map((s) => {
@@ -1691,6 +1719,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
         acceptedRangesFinal.push(range);
         return rawMatch;
       });
+    }
 
     sceneMatches = orderedMatches;
 
@@ -1710,7 +1739,9 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
     updateFlowStage(
       7,
       'completed',
-      `Matched ${validMatchedPairs.length}/${polishedSentences.length} scenes cleanly.`
+      isOriginalMode
+        ? `Locked ${validMatchedPairs.length}/${polishedSentences.length} sentences across full original ${probe.durationSec.toFixed(1)}s timeline.`
+        : `Matched ${validMatchedPairs.length}/${polishedSentences.length} scenes cleanly.`
     );
 
     // ------------------------------------------------------------------------
@@ -1820,27 +1851,34 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
             }
           }
 
-          const tempoPlan = computeVoiceoverTempoMatch(workingDuration, reqDur);
-          if (tempoPlan.warning) {
-            warnings.push(`Sentence #${s.index}: ${tempoPlan.warning}`);
-          }
-
           let finalWavPath = workingPath;
           let finalDur = workingDuration;
-          if (tempoPlan.needsTempoAdjust) {
-            const fitOutPath = path.join(
-              ORIGINAL_RECAP_WORK_DIR,
-              `${jobId}_w_vo_fit_${s.index}.wav`
-            );
-            const adjusted = await adapters.applyTempoToAudio(
-              workingPath,
-              fitOutPath,
-              tempoPlan.atempoFilter
-            );
-            finalWavPath = adjusted.wavPath;
-            finalDur = adjusted.durationSec;
-            if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
-              tempFilesToCleanup.push(finalWavPath);
+          let clipTempoRatio = 1.0;
+
+          // In Original full-duration mode, preserve real natural voice duration here so Stage 7
+          // can allocate exact contiguous full-video slots across [0, probe.durationSec] without
+          // premature per-clip distortion.
+          if (!isOriginalMode) {
+            const tempoPlan = computeVoiceoverTempoMatch(workingDuration, reqDur);
+            if (tempoPlan.warning) {
+              warnings.push(`Sentence #${s.index}: ${tempoPlan.warning}`);
+            }
+            clipTempoRatio = tempoPlan.tempoRatio;
+            if (tempoPlan.needsTempoAdjust) {
+              const fitOutPath = path.join(
+                ORIGINAL_RECAP_WORK_DIR,
+                `${jobId}_w_vo_fit_${s.index}.wav`
+              );
+              const adjusted = await adapters.applyTempoToAudio(
+                workingPath,
+                fitOutPath,
+                tempoPlan.atempoFilter
+              );
+              finalWavPath = adjusted.wavPath;
+              finalDur = adjusted.durationSec;
+              if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+                tempFilesToCleanup.push(finalWavPath);
+              }
             }
           }
 
@@ -1850,7 +1888,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
             audioDurationSec: Number(finalDur.toFixed(3)),
             requiredDurationSec: reqDur,
             rawDurationSec: Number(synth.durationSec.toFixed(3)),
-            tempoRatio: tempoPlan.tempoRatio,
+            tempoRatio: clipTempoRatio,
             status: 'SUCCESS',
             pair
           };
@@ -1890,72 +1928,145 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
     const assemblyItems: AudioAssemblyItem[] = [];
     const builtTimeline: VoiceoverTimelineItem[] = [];
     const renderPairs: Array<{ match: SceneMatchItem; voiceItem: VoiceoverTimelineItem }> = [];
+    const finalClipPathBySentenceIdx = new Map<number, string>();
     let runningTimelineSec = 0;
 
-    const preTargetTotalSec = orderedTtsClips.reduce((sum, c) => sum + c.audioDurationSec, 0);
-    const targetPaceFactor = computeTargetDurationPaceFactor(
-      preTargetTotalSec,
-      bounds.targetDurationSec
-    );
-    if (targetPaceFactor > 1.02) {
-      warnings.push(
-        `Applied smooth ${targetPaceFactor.toFixed(2)}x voiceover pace to align ${preTargetTotalSec.toFixed(1)}s narration with Target Length (${Math.round(bounds.targetDurationSec)}s).`
-      );
-    }
-
-    for (const clip of orderedTtsClips) {
-      const s = clip.pair.sentence;
-      const m = clip.pair.match;
-      const visualDur = Number(Math.max(0.2, m.absEndSec - m.absStartSec).toFixed(3));
-
-      let clipAudioPath = clip.audioPath;
-      let clipAudioDur = clip.audioDurationSec;
-      let effectiveTempo = clip.tempoRatio;
-      if (targetPaceFactor > 1.02) {
-        const paceOutPath = path.join(
-          ORIGINAL_RECAP_WORK_DIR,
-          `${jobId}_w_vo_target_${clip.sentenceIndex}.wav`
+    if (isOriginalMode) {
+      const origPlan = buildOriginalFullDurationPlan({
+        sentences: orderedTtsClips.map((c) => c.pair.sentence),
+        rawVoiceDurationsSec: orderedTtsClips.map((c) => c.audioDurationSec),
+        sourceDurationSec: probe.durationSec
+      });
+      if (origPlan.uniformTempoRatio > 1.02) {
+        warnings.push(
+          `Applied smooth ${origPlan.uniformTempoRatio.toFixed(2)}x voiceover pace to align ${origPlan.totalRawVoiceSec.toFixed(1)}s narration with exact Original duration (${probe.durationSec.toFixed(1)}s).`
         );
-        const paced = await adapters.applyTempoToAudio(
-          clipAudioPath,
-          paceOutPath,
-          buildAtempoFilterChain(targetPaceFactor)
-        );
-        clipAudioPath = paced.wavPath;
-        clipAudioDur = Number(paced.durationSec.toFixed(3));
-        effectiveTempo = Number((clip.tempoRatio * targetPaceFactor).toFixed(4));
-        if (clipAudioPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
-          tempFilesToCleanup.push(clipAudioPath);
-        }
       }
 
-      const voiceStartSec = Number(runningTimelineSec.toFixed(3));
-      const voiceEndSec = Number((runningTimelineSec + clipAudioDur).toFixed(3));
-      runningTimelineSec = voiceEndSec;
+      const updatedMatches: SceneMatchItem[] = [];
+      for (let i = 0; i < orderedTtsClips.length; i++) {
+        const clip = orderedTtsClips[i];
+        const s = clip.pair.sentence;
+        const m = clip.pair.match;
+        const slot = origPlan.slots[i];
+        const timingFilter = buildOriginalClipTimingFilter(slot);
 
-      assemblyItems.push({
-        sentenceIndex: clip.sentenceIndex,
-        audioPath: clipAudioPath,
-        startSec: voiceStartSec,
-        endSec: voiceEndSec,
-        durationSec: clipAudioDur
-      });
+        let clipAudioPath = clip.audioPath;
+        if (timingFilter) {
+          const origOutPath = path.join(
+            ORIGINAL_RECAP_WORK_DIR,
+            `${jobId}_w_vo_orig_${clip.sentenceIndex}.wav`
+          );
+          const adjusted = await adapters.applyTempoToAudio(clipAudioPath, origOutPath, timingFilter);
+          clipAudioPath = adjusted.wavPath;
+          if (clipAudioPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+            tempFilesToCleanup.push(clipAudioPath);
+          }
+        }
 
-      const voItem: VoiceoverTimelineItem = {
-        sentenceIndex: clip.sentenceIndex,
-        text: s.text,
-        voiceStartSec,
-        voiceEndSec,
-        voiceDurationSec: clipAudioDur,
-        visualStartSec: m.absStartSec,
-        visualEndSec: m.absEndSec,
-        visualDurationSec: visualDur,
-        tempoRatio: effectiveTempo,
-        rawVoiceDurationSec: clip.rawDurationSec
-      };
-      clipPathsInOrder.push(clipAudioPath);
-      builtTimeline.push(voItem);
-      renderPairs.push({ match: m, voiceItem: voItem });
+        const updatedMatch: SceneMatchItem = {
+          ...m,
+          relStartSec: slot.visualStartSec,
+          relEndSec: slot.visualEndSec,
+          absStartSec: slot.visualStartSec,
+          absEndSec: slot.visualEndSec,
+          needsFallback: false
+        };
+        updatedMatches.push(updatedMatch);
+
+        assemblyItems.push({
+          sentenceIndex: clip.sentenceIndex,
+          audioPath: clipAudioPath,
+          startSec: slot.visualStartSec,
+          endSec: slot.visualEndSec,
+          durationSec: slot.slotDurationSec
+        });
+
+        const voItem: VoiceoverTimelineItem = {
+          sentenceIndex: clip.sentenceIndex,
+          text: s.text,
+          voiceStartSec: slot.voiceStartSec,
+          voiceEndSec: slot.voiceEndSec,
+          voiceDurationSec: slot.slotDurationSec,
+          visualStartSec: slot.visualStartSec,
+          visualEndSec: slot.visualEndSec,
+          visualDurationSec: slot.slotDurationSec,
+          tempoRatio: slot.tempoRatio,
+          rawVoiceDurationSec: clip.rawDurationSec
+        };
+        clipPathsInOrder.push(clipAudioPath);
+        finalClipPathBySentenceIdx.set(clip.sentenceIndex, clipAudioPath);
+        builtTimeline.push(voItem);
+        renderPairs.push({ match: updatedMatch, voiceItem: voItem });
+      }
+      sceneMatches = updatedMatches;
+    } else {
+      const preTargetTotalSec = orderedTtsClips.reduce((sum, c) => sum + c.audioDurationSec, 0);
+      const targetPaceFactor = computeTargetDurationPaceFactor(
+        preTargetTotalSec,
+        bounds.targetDurationSec
+      );
+      if (targetPaceFactor > 1.02) {
+        warnings.push(
+          `Applied smooth ${targetPaceFactor.toFixed(2)}x voiceover pace to align ${preTargetTotalSec.toFixed(1)}s narration with Target Length (${Math.round(bounds.targetDurationSec)}s).`
+        );
+      }
+
+      for (const clip of orderedTtsClips) {
+        const s = clip.pair.sentence;
+        const m = clip.pair.match;
+        const visualDur = Number(Math.max(0.2, m.absEndSec - m.absStartSec).toFixed(3));
+
+        let clipAudioPath = clip.audioPath;
+        let clipAudioDur = clip.audioDurationSec;
+        let effectiveTempo = clip.tempoRatio;
+        if (targetPaceFactor > 1.02) {
+          const paceOutPath = path.join(
+            ORIGINAL_RECAP_WORK_DIR,
+            `${jobId}_w_vo_target_${clip.sentenceIndex}.wav`
+          );
+          const paced = await adapters.applyTempoToAudio(
+            clipAudioPath,
+            paceOutPath,
+            buildAtempoFilterChain(targetPaceFactor)
+          );
+          clipAudioPath = paced.wavPath;
+          clipAudioDur = Number(paced.durationSec.toFixed(3));
+          effectiveTempo = Number((clip.tempoRatio * targetPaceFactor).toFixed(4));
+          if (clipAudioPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+            tempFilesToCleanup.push(clipAudioPath);
+          }
+        }
+
+        const voiceStartSec = Number(runningTimelineSec.toFixed(3));
+        const voiceEndSec = Number((runningTimelineSec + clipAudioDur).toFixed(3));
+        runningTimelineSec = voiceEndSec;
+
+        assemblyItems.push({
+          sentenceIndex: clip.sentenceIndex,
+          audioPath: clipAudioPath,
+          startSec: voiceStartSec,
+          endSec: voiceEndSec,
+          durationSec: clipAudioDur
+        });
+
+        const voItem: VoiceoverTimelineItem = {
+          sentenceIndex: clip.sentenceIndex,
+          text: s.text,
+          voiceStartSec,
+          voiceEndSec,
+          voiceDurationSec: clipAudioDur,
+          visualStartSec: m.absStartSec,
+          visualEndSec: m.absEndSec,
+          visualDurationSec: visualDur,
+          tempoRatio: effectiveTempo,
+          rawVoiceDurationSec: clip.rawDurationSec
+        };
+        clipPathsInOrder.push(clipAudioPath);
+        finalClipPathBySentenceIdx.set(clip.sentenceIndex, clipAudioPath);
+        builtTimeline.push(voItem);
+        renderPairs.push({ match: m, voiceItem: voItem });
+      }
     }
 
     const masterVoicePath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_master_voice.wav`);
@@ -2114,7 +2225,9 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
             textColor: renderCfg.editSettings?.subtitleTextColor,
             watermarkText: renderCfg.editSettings?.watermarkText,
             timedTexts: renderCfg.editSettings?.timedTexts,
-            totalDurationSec: assembled.durationSec,
+            totalDurationSec: isOriginalMode
+              ? Math.max(assembled.durationSec, probe.durationSec)
+              : assembled.durationSec,
             measureBoxes: measureOriginalRecapCueBoxesWithPango
           }
         );
@@ -2154,7 +2267,10 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
       subtitleTimeline.map((st) => [st.sentenceIndex, st.text])
     );
     const ttsPathByIdx = new Map<number, string>(
-      orderedTtsClips.map((c) => [c.sentenceIndex, c.audioPath])
+      orderedTtsClips.map((c) => [
+        c.sentenceIndex,
+        finalClipPathBySentenceIdx.get(c.sentenceIndex) || c.audioPath
+      ])
     );
 
     // Determine whether caller supplied custom renderSegment or custom renderFinalVideo

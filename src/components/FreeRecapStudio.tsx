@@ -105,6 +105,8 @@ import {
   type DemoScenePreset
 } from './CanvasVideoEditor';
 import { ThumbnailStudioModal } from './ThumbnailStudioModal';
+import { PostRecapThumbnailCoverPanel } from './PostRecapThumbnailCoverPanel';
+import { CapCutFilterGrid } from './CapCutFilterGrid';
 import { CopyrightTimedOverlaysPanel } from './CopyrightTimedOverlaysPanel';
 import { SubtitleEditorModal } from './SubtitleEditorModal';
 
@@ -431,6 +433,8 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
   const [urlLoadError, setUrlLoadError] = useState<string | null>(null);
   const [urlLoadStatusText, setUrlLoadStatusText] = useState<string>('');
   const [isThumbnailStudioOpen, setIsThumbnailStudioOpen] = useState<boolean>(false);
+  const [isThumbCoverModalOpen, setIsThumbCoverModalOpen] = useState<boolean>(false);
+  const [preThumbDubbedUrl, setPreThumbDubbedUrl] = useState<string | null>(null);
 
   // Settings Inspector State
   const [mode, setMode] = useState<RecapMode>('recap');
@@ -597,7 +601,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
         ...effects,
         outputHD: false,
         zoom: false,
-        colorShiftPreset: 'vivid'
+        colorShiftPreset: resolveAllowedColorShiftPresetId(effects.colorShiftPreset, false)
       }
     : {
         ...effects,
@@ -611,7 +615,12 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
     const modeChanged = prevFreeTierRef.current !== isFreeTier;
     prevFreeTierRef.current = isFreeTier;
     if (isFreeTier) {
-      setEffects((prev) => ({ ...prev, outputHD: false, zoom: false, colorShiftPreset: 'vivid' }));
+      setEffects((prev) => ({
+        ...prev,
+        outputHD: false,
+        zoom: false,
+        colorShiftPreset: resolveAllowedColorShiftPresetId(prev.colorShiftPreset, false)
+      }));
       setSubtitleConfig((prev) => {
         const clampedLang = resolveAllowedSubtitleLanguage(prev.subtitleLanguage, true);
         const clampedFont = resolveAllowedBurmeseFontStyle(prev.fontStyle, true);
@@ -1746,6 +1755,80 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
       setIsExportingVideo(false);
       setExportProgressPct(0);
     }
+  };
+
+  // Ensures a server-rendered MP4 URL exists in JOBS_TEMP_DIR before prepending a Thumbnail cover
+  const ensureServerVideoUrlForThumbnailCover = async (): Promise<string | null> => {
+    if (dubbedVideoUrl && dubbedVideoUrl.startsWith('/api/recap/video/')) {
+      return dubbedVideoUrl;
+    }
+    if (!lastJobId) {
+      return dubbedVideoUrl || null;
+    }
+    const exportFreeKeys = isFreeTier ? loadFreeUserApiKeys() : { geminiKey: '', groqKey: '' };
+    const exportRes = await fetch('/api/recap/render-export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
+      body: JSON.stringify({
+        asyncMode: true,
+        jobId: lastJobId,
+        durationSec: Math.max(8, videoDuration || 15),
+        mode,
+        translateAudio,
+        cues,
+        subtitleConfig: effectiveSubtitleConfig,
+        blurEnabled,
+        blurRegions,
+        mirrorFlip: effectiveEffects.mirror,
+        effects: effectiveEffects,
+        aspectRatio,
+        editConfig: effectiveEditConfig,
+        isFreeMode: isFreeTier,
+        userGeminiApiKey:
+          isFreeTier && exportFreeKeys.geminiKey ? exportFreeKeys.geminiKey : undefined,
+        userGroqApiKey:
+          isFreeTier && exportFreeKeys.groqKey ? exportFreeKeys.groqKey : undefined
+      })
+    });
+    const exportData = await exportRes.json().catch(() => null);
+    if (!exportRes.ok || exportData?.ok === false) {
+      throw new Error(exportData?.error || 'Could not export recap MP4 for thumbnail merge.');
+    }
+    if (exportData?.dubbed_video_url) {
+      setDubbedVideoUrl(exportData.dubbed_video_url);
+      return exportData.dubbed_video_url;
+    }
+    if (exportData?.pending && exportData.exportId) {
+      const deadline = Date.now() + 10 * 60 * 1000;
+      const exportId = String(exportData.exportId);
+      let errStreak = 0;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, computeNextPollDelayMs(errStreak)));
+        try {
+          const stResp = await fetch(`/api/recap/render-status/${encodeURIComponent(exportId)}`, {
+            cache: 'no-store',
+            signal: AbortSignal.timeout(12000)
+          });
+          const stData = await stResp.json().catch(() => null);
+          if (!stData) {
+            errStreak++;
+            continue;
+          }
+          errStreak = 0;
+          if (stData.status === 'done' && stData.dubbed_video_url) {
+            setDubbedVideoUrl(stData.dubbed_video_url);
+            return stData.dubbed_video_url;
+          }
+          if (stData.status === 'error' || stData.ok === false) {
+            throw new Error(stData.error || 'Subtitle MP4 export failed');
+          }
+        } catch (pollErr) {
+          errStreak++;
+          if (errStreak >= 12) throw pollErr;
+        }
+      }
+    }
+    return dubbedVideoUrl || null;
   };
 
   // Standalone MP3 Audio Download handler (for CapCut / external audio editing)
@@ -3676,7 +3759,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                             tooltip="Pick from 10 cinematic color grading effects. Vivid Warm is free; 9 extra effects are Credit Mode only."
                           />
                           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-300">
-                            {isFreeTier ? '1 Free · 9 Credit' : '10 FX'}
+                            20 CapCut FX
                           </span>
                         </div>
                         <StreamWaveSwitch
@@ -3688,108 +3771,37 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                               colorShift: v,
                               colorShiftPreset: resolveAllowedColorShiftPresetId(
                                 prev.colorShiftPreset,
-                                isFreeTier
+                                false
                               )
                             }));
                           }}
                         />
                       </div>
 
-                      {/* Swipeable / Tap-to-Select 10 Color Shift Effect Presets Strip */}
-                      <div className="mt-2 flex flex-col gap-1">
-                        <div className="flex items-center justify-between text-[9.5px] text-stone-400 dark:text-slate-500">
-                          <span>
-                            {uiLang === 'my'
-                              ? 'လက်ဖြင့် ဘေးဆွဲ၍ Effect ၁၀ မျိုး ရွေးနိုင်သည်'
-                              : 'Swipe & tap to pick a color effect'}
-                          </span>
-                          {effectiveEffects.colorShift && (
-                            <span className="font-semibold text-amber-600 dark:text-amber-300">
-                              {(() => {
-                                const cur = COLOR_SHIFT_PRESETS.find(
-                                  (p) => p.id === (effectiveEffects.colorShiftPreset || 'vivid')
-                                );
-                                return cur ? (uiLang === 'my' ? cur.labelMy : cur.labelEn) : '';
-                              })()}
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          data-testid="color-shift-preset-strip"
-                          className="flex touch-pan-x snap-x gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                        >
-                          {COLOR_SHIFT_PRESETS.map((preset, idx) => {
-                            const isLocked = isFreeTier && !preset.freeAllowed;
-                            const isSelected =
-                              effectiveEffects.colorShift &&
-                              (effectiveEffects.colorShiftPreset || 'vivid') === preset.id;
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                data-testid={`color-shift-preset-${preset.id}`}
-                                onClick={() => {
-                                  playUiSound('tap');
-                                  if (isLocked) {
-                                    setColorShiftLockNotice(
-                                      uiLang === 'my'
-                                        ? `"${preset.labelMy}" Effect ကို Credit Mode တွင်သာ အသုံးပြုနိုင်ပါသည် (Free Mode တွင် #1 စိုပြေ ၁ မျိုးသာ ရပါသည်)`
-                                        : `"${preset.labelEn}" is Credit Mode only (Free Mode includes Vivid Warm only).`
-                                    );
-                                    return;
-                                  }
-                                  setColorShiftLockNotice(null);
-                                  setEffects((prev) => ({
-                                    ...prev,
-                                    colorShift: true,
-                                    colorShiftPreset: preset.id
-                                  }));
-                                }}
-                                className={`group relative flex w-[74px] shrink-0 snap-start flex-col items-center gap-1 rounded-xl border p-1.5 text-center transition-all ${
-                                  isSelected
-                                    ? 'border-amber-500 bg-amber-500/15 ring-1 ring-amber-500/50 dark:border-amber-400'
-                                    : isLocked
-                                      ? 'cursor-not-allowed border-stone-200/70 bg-stone-100/70 opacity-75 dark:border-slate-800 dark:bg-[#0D1117]/80'
-                                      : 'cursor-pointer border-stone-200/90 bg-white hover:border-amber-400 dark:border-slate-700/80 dark:bg-[#111720] dark:hover:border-amber-400/60'
-                                }`}
-                              >
-                                <div
-                                  className="relative flex h-7 w-full items-center justify-center overflow-hidden rounded-lg shadow-inner"
-                                  style={{ background: preset.swatchGradient }}
-                                >
-                                  <span className="absolute top-0.5 left-1 font-mono text-[8px] font-bold text-white/90 drop-shadow">
-                                    {idx + 1}
-                                  </span>
-                                  {isLocked ? (
-                                    <span className="flex items-center gap-0.5 rounded-full bg-black/65 px-1.5 py-0.5 text-[8px] font-bold text-amber-300">
-                                      <Lock className="size-2.5" />
-                                      <span>Pro</span>
-                                    </span>
-                                  ) : preset.freeAllowed && isFreeTier ? (
-                                    <span className="rounded-full bg-black/55 px-1.5 py-0.5 text-[8px] font-bold text-emerald-300">
-                                      Free
-                                    </span>
-                                  ) : isSelected ? (
-                                    <Check className="size-3.5 stroke-[3] text-white drop-shadow" />
-                                  ) : null}
-                                </div>
-                                <span
-                                  className={`line-clamp-1 w-full text-[9.5px] font-bold ${
-                                    isSelected
-                                      ? 'text-amber-700 dark:text-amber-300'
-                                      : 'text-stone-700 dark:text-slate-300'
-                                  }`}
-                                >
-                                  {uiLang === 'my' ? preset.labelMy : preset.labelEn}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
+                      {/* CapCut-Style 20 Filters Visual Grid */}
+                      <div className="mt-2">
+                        <CapCutFilterGrid
+                          uiLang={uiLang}
+                          enabled={effectiveEffects.colorShift}
+                          selectedPresetId={effectiveEffects.colorShiftPreset || 'capcut_4k'}
+                          testIdPrefix="color-shift-preset"
+                          onSelectNone={() => {
+                            setColorShiftLockNotice(null);
+                            setEffects((prev) => ({ ...prev, colorShift: false }));
+                          }}
+                          onSelectPreset={(presetId) => {
+                            setColorShiftLockNotice(null);
+                            setEffects((prev) => ({
+                              ...prev,
+                              colorShift: true,
+                              colorShiftPreset: presetId
+                            }));
+                          }}
+                        />
                         {colorShiftLockNotice && (
                           <p
                             data-testid="color-shift-lock-notice"
-                            className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] font-medium text-amber-800 dark:text-amber-200"
+                            className="mt-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] font-medium text-amber-800 dark:text-amber-200"
                           >
                             {colorShiftLockNotice}
                           </p>
@@ -4409,25 +4421,31 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
 
                   <button
                     type="button"
-                    data-testid="open-thumbnail-studio-btn"
+                    data-testid="open-thumbnail-cover-btn"
                     onClick={() => {
-                      playUiSound(isFreeTier ? 'blocked' : 'tap');
-                      setIsThumbnailStudioOpen(true);
+                      playUiSound('tap');
+                      setIsThumbCoverModalOpen(true);
                     }}
-                    className={`inline-flex h-10 cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-4 text-xs font-bold shadow-2xs transition-all active:scale-95 ${
-                      isFreeTier
-                        ? 'border-stone-300/80 bg-stone-100/90 text-stone-600 hover:border-amber-500/50 hover:text-amber-700 dark:border-slate-700/80 dark:bg-[#151C26] dark:text-slate-300 dark:hover:border-amber-500/45 dark:hover:text-amber-300'
-                        : 'border-amber-500/45 bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25'
-                    }`}
+                    className="inline-flex h-10 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-500/50 bg-amber-500/15 px-3.5 text-xs font-bold text-amber-800 shadow-2xs transition-all hover:bg-amber-500/25 active:scale-95 dark:border-amber-500/45 dark:bg-amber-500/18 dark:text-amber-200"
                   >
-                    {isFreeTier ? <Lock className="size-3.5 text-amber-500" /> : <ImageIcon className="size-3.5" />}
-                    <span>{uiLang === 'my' ? 'Title & Thumbnail 3ပုံ' : 'Title & 3 Thumbnails'}</span>
-                    {isFreeTier && (
-                      <span className="rounded-md bg-amber-500/18 px-1.5 py-0.5 text-[9px] font-extrabold text-amber-600 dark:text-amber-300">
-                        Credit
-                      </span>
-                    )}
+                    <ImageIcon className="size-3.5" />
+                    <span>{uiLang === 'my' ? 'Thumbnail ပေါင်း & Prompt' : 'Thumbnail Cover & Prompt'}</span>
                   </button>
+
+                  {!isFreeTier && (
+                    <button
+                      type="button"
+                      data-testid="open-thumbnail-studio-btn"
+                      onClick={() => {
+                        playUiSound('tap');
+                        setIsThumbnailStudioOpen(true);
+                      }}
+                      className="inline-flex h-10 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-stone-200/90 bg-white px-3.5 text-xs font-semibold text-stone-700 shadow-2xs transition-all hover:bg-stone-50 active:scale-95 dark:border-slate-700/80 dark:bg-[#151C26] dark:text-slate-200 dark:hover:bg-[#1D2735]"
+                    >
+                      <Sparkles className="size-3.5 text-amber-500" />
+                      <span>{uiLang === 'my' ? 'AI 3 ပုံ' : 'AI 3 Posters'}</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -4650,31 +4668,37 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
 
                 <button
                   type="button"
-                  data-testid="mobile-open-thumbnail-studio-btn"
+                  data-testid="mobile-open-thumbnail-cover-btn"
                   onClick={() => {
-                    playUiSound(isFreeTier ? 'blocked' : 'tap');
-                    setIsThumbnailStudioOpen(true);
+                    playUiSound('tap');
+                    setIsThumbCoverModalOpen(true);
                   }}
-                  className={`flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 text-xs font-bold shadow-xs transition-all select-none active:scale-95 ${
-                    isFreeTier
-                      ? 'border-stone-300/80 bg-stone-100/90 text-stone-700 hover:border-amber-500/50 dark:border-slate-700/80 dark:bg-[#151C26] dark:text-slate-300'
-                      : 'border-amber-500/45 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:border-amber-500/40 dark:bg-amber-500/18 dark:text-amber-200'
-                  }`}
+                  className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-3 text-xs font-bold text-amber-800 shadow-xs transition-all select-none hover:bg-amber-500/25 active:scale-95 dark:border-amber-500/40 dark:bg-amber-500/18 dark:text-amber-200"
                 >
-                  {isFreeTier ? (
-                    <Lock className="size-4 shrink-0 text-amber-500" />
-                  ) : (
-                    <ImageIcon className="size-4 shrink-0" />
-                  )}
+                  <ImageIcon className="size-4 shrink-0" />
                   <span>
-                    {uiLang === 'my' ? 'ခေါင်းစဉ် Auto & Thumbnail 3 ပုံထုတ်မည်' : 'Auto Title & 3 Thumbnails'}
+                    {uiLang === 'my'
+                      ? 'ခေါင်းစဉ် ၅ ခု၊ Gemini Prompt & Thumbnail ပေါင်းမည်'
+                      : '5 Titles, Gemini Prompts & Thumbnail Cover'}
                   </span>
-                  {isFreeTier && (
-                    <span className="rounded-md bg-amber-500/18 px-1.5 py-0.5 text-[9px] font-extrabold text-amber-600 dark:text-amber-300">
-                      Credit Only
-                    </span>
-                  )}
                 </button>
+
+                {!isFreeTier && (
+                  <button
+                    type="button"
+                    data-testid="mobile-open-thumbnail-studio-btn"
+                    onClick={() => {
+                      playUiSound('tap');
+                      setIsThumbnailStudioOpen(true);
+                    }}
+                    className="flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 shadow-xs transition-all select-none hover:bg-stone-50 active:scale-95 dark:border-slate-700 dark:bg-[#151C26] dark:text-slate-200"
+                  >
+                    <Sparkles className="size-3.5 shrink-0 text-amber-500" />
+                    <span>
+                      {uiLang === 'my' ? 'AI Thumbnail 3 ပုံထုတ်မည် (Credit)' : 'Generate 3 AI Posters'}
+                    </span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -5177,6 +5201,39 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
             onNavigateToProStudio();
           } else if (onNavigateToWallet) {
             onNavigateToWallet();
+          }
+        }}
+      />
+
+      {/* Universal 5 Viral Titles, Gemini App Thumbnail Prompts & Video Cover Merger (ALL Modes: Free + Credit) */}
+      <PostRecapThumbnailCoverPanel
+        uiLang={uiLang}
+        variant="modal"
+        isOpen={isThumbCoverModalOpen}
+        onClose={() => setIsThumbCoverModalOpen(false)}
+        baseVideoUrl={preThumbDubbedUrl || dubbedVideoUrl}
+        ensureBaseVideoUrl={ensureServerVideoUrlForThumbnailCover}
+        videoAspectRatio={aspectRatio}
+        scriptText={cues.map((c) => c.text).join(' ')}
+        cues={cues}
+        initialTitle={videoTitle || originalFilename}
+        initialPartNumber={1}
+        targetLanguage={targetLanguage}
+        jobId={lastJobId}
+        localUploadId={loadedLocalUploadId}
+        videoDurationSec={videoDuration}
+        isFreeMode={isFreeTier}
+        modeTag={isFreeTier ? 'free_recap' : 'pro_recap'}
+        onMergedVideoReady={(mergedUrl) => {
+          if (!preThumbDubbedUrl && dubbedVideoUrl) {
+            setPreThumbDubbedUrl(dubbedVideoUrl);
+          }
+          setDubbedVideoUrl(mergedUrl);
+        }}
+        onRevertToBaseVideo={() => {
+          if (preThumbDubbedUrl) {
+            setDubbedVideoUrl(preThumbDubbedUrl);
+            setPreThumbDubbedUrl(null);
           }
         }}
       />

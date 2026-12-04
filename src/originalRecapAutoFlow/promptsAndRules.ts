@@ -1351,6 +1351,11 @@ export function buildStage4LeadScriptwriterPrompt(params: {
       ? ` (~${Math.round(params.targetDurationSec)} seconds total spoken duration)`
       : '';
 
+  const isOriginalMode = isOriginalTargetLength(params.targetLength);
+  const originalModeDirective = isOriginalMode
+    ? `\nORIGINAL FULL-DURATION MODE (CRITICAL): The user selected "Original" length to match the ENTIRE ${sourceDur}s video 1:1. Do NOT skip scenes or shorten the recap — narrate every key visual progression chronologically from 0.0s to ${sourceDur}s so the spoken narration naturally fills the full ${sourceDur}s duration.`
+    : '';
+
   return `You are the Lead Recap Scriptwriter Agent.
 
 ${categoryPrompt}
@@ -1361,7 +1366,7 @@ SCRIPT STYLE (${params.scriptStyle}):
 ${stylePrompt}
 
 TARGET LENGTH: ${params.targetLength}${targetDurNote} — Write between ${params.minSentences} and ${params.maxSentences} spoken sentences in ${params.targetLanguage}.
-SOURCE VIDEO DURATION: ${sourceDur}s.
+SOURCE VIDEO DURATION: ${sourceDur}s.${originalModeDirective}
 ${continuityBlock}
 === MASTER STORY BLUEPRINT ===
 ${params.masterSummary}
@@ -1394,7 +1399,11 @@ Rules:
 6. Do not put timestamps inside the text field.
 7. Do not put brackets, scene directions, or technical notes inside text.
 8. Do not repeat the same idea in consecutive sentences.
-9. Skip intros, logos, credits, black frames, and filler.
+${
+  isOriginalMode
+    ? `9. Cover the ENTIRE original ${sourceDur}s video smoothly from the very first scene (near 0.0s) through the final scene (near ${maximumRefSec}s) without dropping opening or ending moments.`
+    : '9. Skip intros, logos, credits, black frames, and filler.'
+}
 10. Keep every sentence concise for voiceover (~3.8 to 5.0 seconds spoken; ~52–74 Burmese characters or ~11–16 English words).
 11. STRICT TARGET LENGTH BUDGET: Output between ${params.minSentences} and ${params.maxSentences} sentences TOTAL — NEVER exceed ${params.maxSentences} sentences — so the finished voiceover lands tightly on ${targetDurNote ? targetDurNote.trim() : params.targetLength} while covering the full beginning-to-end story arc.
 12. Return JSON only.`;
@@ -1618,6 +1627,13 @@ export function resolveUploadedVideoTargetPlan(params: {
   };
 }
 
+export function isOriginalTargetLength(targetLength?: TargetLength | string): boolean {
+  return String(targetLength || '')
+    .trim()
+    .toLowerCase()
+    .includes('original');
+}
+
 export function resolveSentenceBounds(params: {
   targetLength: TargetLength;
   targetDurationSec?: number;
@@ -1626,7 +1642,9 @@ export function resolveSentenceBounds(params: {
   maxSentences?: number;
 }): { minSentences: number; maxSentences: number; targetDurationSec: number } {
   const safeSource = Math.max(1, params.sourceDurationSec);
-  let defaultTargetDur = params.targetDurationSec;
+  const originalMode = isOriginalTargetLength(params.targetLength);
+
+  let defaultTargetDur = originalMode ? safeSource : params.targetDurationSec;
   if (!defaultTargetDur || !Number.isFinite(defaultTargetDur) || defaultTargetDur <= 0) {
     const norm = (params.targetLength || '').trim().toLowerCase();
     if (norm.includes('original')) {
@@ -1639,18 +1657,22 @@ export function resolveSentenceBounds(params: {
       defaultTargetDur = Math.min(safeSource, 150);
     }
   }
-  const effectiveTarget = Math.max(5, Math.min(defaultTargetDur, Math.max(5, safeSource)));
+  const effectiveTarget = originalMode
+    ? safeSource
+    : Math.max(5, Math.min(defaultTargetDur, Math.max(5, safeSource)));
+
   // Real-world Burmese/multilingual TTS narration averages ~4.5s per spoken recap sentence
-  const AVG_SPOKEN_SEC_PER_SENTENCE = 4.5;
-  const idealCount = Math.max(2, Math.round(effectiveTarget / AVG_SPOKEN_SEC_PER_SENTENCE));
+  // In Original mode, aim slightly denser (~4.2s/sentence) so narration fills the entire original video cleanly
+  const avgSpokenSecPerSentence = originalMode ? 4.2 : 4.5;
+  const idealCount = Math.max(2, Math.round(effectiveTarget / avgSpokenSecPerSentence));
   const minSentences =
     typeof params.minSentences === 'number' && params.minSentences >= 1
       ? Math.floor(params.minSentences)
-      : Math.max(2, Math.floor(idealCount * 0.86));
+      : Math.max(2, Math.floor(idealCount * (originalMode ? 0.9 : 0.86)));
   const maxSentences =
     typeof params.maxSentences === 'number' && params.maxSentences >= minSentences
       ? Math.floor(params.maxSentences)
-      : Math.max(minSentences + 2, Math.ceil(idealCount * 1.08));
+      : Math.max(minSentences + 2, Math.ceil(idealCount * (originalMode ? 1.15 : 1.08)));
 
   return {
     minSentences,
@@ -1753,6 +1775,207 @@ export function computeTargetDurationPaceFactor(
   const ratio = totalVoiceoverSec / targetDurationSec;
   if (ratio <= 1.08) return 1.0;
   return Number(Math.min(1.22, ratio).toFixed(4));
+}
+
+export interface OriginalFullDurationSlot {
+  sentenceIndex: number;
+  visualStartSec: number;
+  visualEndSec: number;
+  slotDurationSec: number;
+  spokenDurationSec: number;
+  rawVoiceDurationSec: number;
+  tempoRatio: number;
+  preSilenceSec: number;
+  postSilenceSec: number;
+  voiceStartSec: number;
+  voiceEndSec: number;
+}
+
+export interface OriginalFullDurationPlan {
+  sourceDurationSec: number;
+  totalRawVoiceSec: number;
+  totalSlotDurationSec: number;
+  uniformTempoRatio: number;
+  slots: OriginalFullDurationSlot[];
+}
+
+/**
+ * Builds a deterministic 1:1 full-duration timeline for `Original (မူရင်းအတိုင်း)` mode.
+ *
+ * Guarantees:
+ * - Visual slots partition `[0, sourceDurationSec]` contiguously and seamlessly
+ *   (`sum(slotDurationSec) === sourceDurationSec`), so a 0:45 source video ALWAYS renders
+ *   as a full 0:45 recap video at natural 1.0x playback speed with zero dropped scenes.
+ * - When raw TTS narration is shorter than `sourceDurationSec` (e.g., 35s voiceover on a 45s video),
+ *   narration stays at crisp natural `1.0x` speed (never slow-motion) with balanced natural pauses
+ *   between clips, while `voiceStartSec..voiceEndSec` locks subtitles strictly to spoken audio.
+ * - When raw TTS narration exceeds `sourceDurationSec`, applies a smooth uniform `atempo` factor
+ *   so narration lands cleanly inside the exact original video duration.
+ */
+export function buildOriginalFullDurationPlan(params: {
+  sentences: GeneratedSentenceItem[];
+  rawVoiceDurationsSec: number[];
+  sourceDurationSec: number;
+}): OriginalFullDurationPlan {
+  const safeSource = Number(Math.max(0.5, params.sourceDurationSec || 0.5).toFixed(3));
+  const count = Math.min(params.sentences.length, params.rawVoiceDurationsSec.length);
+  if (count <= 0) {
+    return {
+      sourceDurationSec: safeSource,
+      totalRawVoiceSec: 0,
+      totalSlotDurationSec: 0,
+      uniformTempoRatio: 1.0,
+      slots: []
+    };
+  }
+
+  const rawDurs = params.rawVoiceDurationsSec
+    .slice(0, count)
+    .map((d) => Math.max(0.25, Number.isFinite(d) ? d : 1.0));
+  const totalRawVoiceSec = Number(rawDurs.reduce((s, d) => s + d, 0).toFixed(3));
+
+  // If total voice exceeds source duration, gently speed up uniformly so narration fits inside safeSource.
+  // Allow up to 1.45x in extreme overshoot cases so total audio still locks to original video length.
+  let uniformTempoRatio = 1.0;
+  if (totalRawVoiceSec > safeSource + 0.02) {
+    uniformTempoRatio = Number(Math.min(1.45, totalRawVoiceSec / safeSource).toFixed(4));
+  }
+
+  const pacedDurs = rawDurs.map((d) => d / uniformTempoRatio);
+  const totalPacedSec = pacedDurs.reduce((s, d) => s + d, 0);
+
+  // Allocate exact slot durations summing precisely to safeSource:
+  // - If totalPacedSec <= safeSource: every slot gets its full spoken duration + proportional share of breathing room.
+  // - If totalPacedSec > safeSource (even at 1.45x): scale slot durations proportionally so sum === safeSource.
+  const rawSlotDurs: number[] = [];
+  if (totalPacedSec <= safeSource) {
+    const spareSec = Math.max(0, safeSource - totalPacedSec);
+    // Distribute spare breathing room evenly with mild weighting by sentence length
+    const weightSum = pacedDurs.reduce((s, d) => s + (0.65 + 0.35 * (d / Math.max(0.1, totalPacedSec / count))), 0);
+    for (let i = 0; i < count; i++) {
+      const weight = 0.65 + 0.35 * (pacedDurs[i] / Math.max(0.1, totalPacedSec / count));
+      const share = spareSec * (weight / Math.max(0.001, weightSum));
+      rawSlotDurs.push(pacedDurs[i] + share);
+    }
+  } else {
+    const scale = safeSource / totalPacedSec;
+    for (let i = 0; i < count; i++) {
+      rawSlotDurs.push(Math.max(0.2, pacedDurs[i] * scale));
+    }
+  }
+
+  // Convert into millisecond-rounded contiguous slots [0, safeSource] with exact closure on final slot
+  const slots: OriginalFullDurationSlot[] = [];
+  let cursorSec = 0;
+
+  for (let i = 0; i < count; i++) {
+    const sentence = params.sentences[i];
+    const isLast = i === count - 1;
+    const visualStartSec = Number(cursorSec.toFixed(3));
+    const visualEndSec = isLast
+      ? safeSource
+      : Number(Math.min(safeSource - 0.1 * (count - 1 - i), cursorSec + rawSlotDurs[i]).toFixed(3));
+    const slotDurationSec = Number(Math.max(0.1, visualEndSec - visualStartSec).toFixed(3));
+    cursorSec = visualEndSec;
+
+    // Determine exact tempo ratio for this clip if slot is tighter than raw clip
+    let clipTempoRatio = uniformTempoRatio;
+    let spokenDurationSec = Number((rawDurs[i] / clipTempoRatio).toFixed(3));
+    if (spokenDurationSec > slotDurationSec + 0.015) {
+      clipTempoRatio = Number(Math.min(1.6, rawDurs[i] / Math.max(0.1, slotDurationSec)).toFixed(4));
+      spokenDurationSec = Number(Math.min(slotDurationSec, rawDurs[i] / clipTempoRatio).toFixed(3));
+    } else {
+      spokenDurationSec = Math.min(slotDurationSec, spokenDurationSec);
+    }
+
+    const gapSec = Math.max(0, Number((slotDurationSec - spokenDurationSec).toFixed(3)));
+    // Subtle natural lead-in pause (crisper on first sentence so narration starts right away)
+    const maxLeadIn = i === 0 ? 0.08 : 0.18;
+    const preSilenceSec =
+      gapSec >= 0.04 ? Number(Math.min(maxLeadIn, gapSec * 0.22).toFixed(3)) : 0;
+    const postSilenceSec = Number(Math.max(0, gapSec - preSilenceSec).toFixed(3));
+
+    const voiceStartSec = Number((visualStartSec + preSilenceSec).toFixed(3));
+    const voiceEndSec = Number(
+      Math.min(visualEndSec, Math.max(voiceStartSec + 0.05, voiceStartSec + spokenDurationSec)).toFixed(3)
+    );
+
+    slots.push({
+      sentenceIndex: sentence.index,
+      visualStartSec,
+      visualEndSec,
+      slotDurationSec,
+      spokenDurationSec: Number((voiceEndSec - voiceStartSec).toFixed(3)),
+      rawVoiceDurationSec: Number(rawDurs[i].toFixed(3)),
+      tempoRatio: clipTempoRatio,
+      preSilenceSec,
+      postSilenceSec,
+      voiceStartSec,
+      voiceEndSec
+    });
+  }
+
+  const totalSlotDurationSec = Number(
+    slots.reduce((sum, item) => sum + item.slotDurationSec, 0).toFixed(3)
+  );
+
+  return {
+    sourceDurationSec: safeSource,
+    totalRawVoiceSec,
+    totalSlotDurationSec,
+    uniformTempoRatio,
+    slots
+  };
+}
+
+/**
+ * Builds the FFmpeg `-af` filter string to pace and/or silence-pad a single voiceover clip
+ * to match its exact `OriginalFullDurationSlot` duration without distorting voice pitch/speed.
+ */
+export function buildOriginalClipTimingFilter(slot: OriginalFullDurationSlot): string | null {
+  const parts: string[] = [];
+  const needsTempo = Math.abs(slot.tempoRatio - 1.0) >= 0.015;
+  if (needsTempo) {
+    parts.push(buildAtempoFilterChain(slot.tempoRatio));
+  }
+  const preMs = Math.max(0, Math.round(slot.preSilenceSec * 1000));
+  if (preMs >= 10) {
+    parts.push(`adelay=${preMs}:all=1`);
+  }
+  const needsPadOrTrim =
+    preMs >= 10 || slot.postSilenceSec >= 0.01 || needsTempo;
+  if (needsPadOrTrim) {
+    const durStr = Math.max(0.1, slot.slotDurationSec).toFixed(3);
+    parts.push(`apad=whole_dur=${durStr}`, `atrim=0:${durStr}`, 'asetpts=PTS-STARTPTS');
+  }
+  return parts.length > 0 ? parts.join(',') : null;
+}
+
+/**
+ * Guarantees every sentence receives a contiguous chronological SceneMatchItem covering
+ * `[0, sourceDurationSec]` when `Original (မူရင်းအတိုင်း)` mode is active (zero dropped sentences).
+ */
+export function buildOriginalContiguousSceneMatches(
+  sentences: GeneratedSentenceItem[],
+  sourceDurationSec: number
+): SceneMatchItem[] {
+  const ordered = sentences.slice().sort((a, b) => a.index - b.index);
+  if (ordered.length === 0) return [];
+  const safeSource = Number(Math.max(0.5, sourceDurationSec || 0.5).toFixed(3));
+  const step = safeSource / ordered.length;
+  return ordered.map((s, idx) => {
+    const startSec = Number((idx * step).toFixed(3));
+    const endSec = idx === ordered.length - 1 ? safeSource : Number(((idx + 1) * step).toFixed(3));
+    return {
+      sentenceIndex: s.index,
+      relStartSec: startSec,
+      relEndSec: endSec,
+      absStartSec: startSec,
+      absEndSec: endSec,
+      reason: 'Original full-duration 1:1 chronological timeline slot',
+      needsFallback: false
+    };
+  });
 }
 
 export function splitSourceVideoIntoWindows(

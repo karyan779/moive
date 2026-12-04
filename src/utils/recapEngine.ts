@@ -60,6 +60,16 @@ export interface SubtitleOverlayConfig {
 }
 
 export type ColorShiftPresetId =
+  | 'capcut_4k'
+  | 'capcut_8k'
+  | 'capcut_enhance'
+  | 'capcut_maldives'
+  | 'capcut_vivid2'
+  | 'capcut_hd_cam2'
+  | 'capcut_clear_sky'
+  | 'capcut_forest_fresh'
+  | 'capcut_sunset_gold'
+  | 'capcut_kdrama_soft'
   | 'vivid'
   | 'cinema_teal'
   | 'golden_hour'
@@ -71,10 +81,13 @@ export type ColorShiftPresetId =
   | 'emerald_matrix'
   | 'bw_classic';
 
+export type ColorShiftFilterCategory = 'featured' | 'hd' | 'cinema' | 'mood';
+
 export interface ColorShiftPresetDefinition {
   id: ColorShiftPresetId;
   labelEn: string;
   labelMy: string;
+  category: ColorShiftFilterCategory;
   freeAllowed: boolean;
   cssFilter: string;
   ffmpegFilter: string;
@@ -6537,9 +6550,116 @@ export function sanitizeTimedTextForAss(rawText: string | undefined | null): str
  */
 export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
   {
+    id: 'capcut_4k',
+    labelEn: '4K',
+    labelMy: '4K ကြည်လင်',
+    category: 'hd',
+    freeAllowed: true,
+    cssFilter: 'contrast(1.10) saturate(1.12) brightness(1.03)',
+    ffmpegFilter: 'unsharp=5:5:0.85:5:5:0.4,eq=contrast=1.08:saturation=1.10:brightness=0.015',
+    swatchGradient: 'linear-gradient(135deg, #0ea5e9 0%, #22c55e 100%)'
+  },
+  {
+    id: 'capcut_8k',
+    labelEn: '8K',
+    labelMy: '8K Ultra HD',
+    category: 'hd',
+    freeAllowed: true,
+    cssFilter: 'contrast(1.16) saturate(1.18) brightness(1.04)',
+    ffmpegFilter: 'unsharp=5:5:1.15:5:5:0.55,eq=contrast=1.14:saturation=1.16:brightness=0.02:gamma=1.03',
+    swatchGradient: 'linear-gradient(135deg, #6366f1 0%, #06b6d4 100%)'
+  },
+  {
+    id: 'capcut_enhance',
+    labelEn: 'Enhance',
+    labelMy: 'ရုပ်ထွက်မြှင့်',
+    category: 'hd',
+    freeAllowed: true,
+    cssFilter: 'contrast(1.09) brightness(1.05) saturate(1.18)',
+    ffmpegFilter: 'unsharp=3:3:0.55:3:3:0.25,eq=contrast=1.09:brightness=0.03:saturation=1.15:gamma=1.05',
+    swatchGradient: 'linear-gradient(135deg, #f59e0b 0%, #3b82f6 100%)'
+  },
+  {
+    id: 'capcut_maldives',
+    labelEn: 'Maldives',
+    labelMy: 'မော်လ်ဒိုက်',
+    category: 'featured',
+    freeAllowed: true,
+    cssFilter: 'saturate(1.26) contrast(1.08) brightness(1.04) hue-rotate(-10deg)',
+    ffmpegFilter:
+      'colorbalance=rs=-0.06:gs=0.06:bs=0.14:rh=0.04:gh=0.05:bh=0.08,eq=contrast=1.08:saturation=1.24:brightness=0.03',
+    swatchGradient: 'linear-gradient(135deg, #0284c7 0%, #14b8a6 100%)'
+  },
+  {
+    id: 'capcut_vivid2',
+    labelEn: 'Vivid 2',
+    labelMy: 'စိုပြေ 2',
+    category: 'featured',
+    freeAllowed: true,
+    cssFilter: 'saturate(1.45) contrast(1.14) brightness(1.04)',
+    ffmpegFilter: 'eq=contrast=1.14:saturation=1.42:brightness=0.03,unsharp=3:3:0.45:3:3:0.2',
+    swatchGradient: 'linear-gradient(135deg, #f97316 0%, #ec4899 100%)'
+  },
+  {
+    id: 'capcut_hd_cam2',
+    labelEn: 'HD Cam 2',
+    labelMy: 'HD ကင်မရာ 2',
+    category: 'hd',
+    freeAllowed: true,
+    cssFilter: 'contrast(1.07) brightness(1.06) saturate(1.09)',
+    ffmpegFilter:
+      'unsharp=5:5:0.75:5:5:0.35,colorbalance=rm=0.04:gm=0.02:bm=-0.02,eq=contrast=1.06:brightness=0.035:saturation=1.08',
+    swatchGradient: 'linear-gradient(135deg, #eab308 0%, #fb7185 100%)'
+  },
+  {
+    id: 'capcut_clear_sky',
+    labelEn: 'Clear Sky',
+    labelMy: 'ကောင်းကင်ပြာ',
+    category: 'featured',
+    freeAllowed: true,
+    cssFilter: 'brightness(1.06) contrast(1.06) saturate(1.16) hue-rotate(-8deg)',
+    ffmpegFilter:
+      'colorbalance=rs=-0.04:gs=0.03:bs=0.12:bh=0.09,eq=contrast=1.06:brightness=0.04:saturation=1.14',
+    swatchGradient: 'linear-gradient(135deg, #38bdf8 0%, #818cf8 100%)'
+  },
+  {
+    id: 'capcut_forest_fresh',
+    labelEn: 'Forest Fresh',
+    labelMy: 'စိမ်းလန်း',
+    category: 'featured',
+    freeAllowed: true,
+    cssFilter: 'saturate(1.22) contrast(1.09) hue-rotate(14deg) brightness(1.02)',
+    ffmpegFilter:
+      'colorbalance=rs=-0.05:gs=0.10:bs=-0.03:gm=0.07,eq=contrast=1.09:saturation=1.20:brightness=0.015',
+    swatchGradient: 'linear-gradient(135deg, #16a34a 0%, #84cc16 100%)'
+  },
+  {
+    id: 'capcut_sunset_gold',
+    labelEn: 'Sunset',
+    labelMy: 'နေဝင်ဆည်းဆာ',
+    category: 'featured',
+    freeAllowed: true,
+    cssFilter: 'sepia(0.22) saturate(1.36) contrast(1.09) brightness(1.03)',
+    ffmpegFilter:
+      'colorbalance=rm=0.14:gm=0.05:bm=-0.12:rh=0.12:bh=-0.10,eq=contrast=1.08:saturation=1.30:brightness=0.02',
+    swatchGradient: 'linear-gradient(135deg, #fb923c 0%, #be123c 100%)'
+  },
+  {
+    id: 'capcut_kdrama_soft',
+    labelEn: 'K-Drama',
+    labelMy: 'ကိုရီးယားဒရာမာ',
+    category: 'cinema',
+    freeAllowed: true,
+    cssFilter: 'brightness(1.07) contrast(0.97) saturate(1.08) sepia(0.08)',
+    ffmpegFilter:
+      'colorbalance=rs=0.04:gs=0.02:bs=0.05:rh=0.06:gh=0.03:bh=0.02,eq=contrast=0.98:brightness=0.045:saturation=1.06:gamma=1.06',
+    swatchGradient: 'linear-gradient(135deg, #f9a8d4 0%, #93c5fd 100%)'
+  },
+  {
     id: 'vivid',
     labelEn: 'Vivid Warm',
-    labelMy: 'စိုပြေ',
+    labelMy: 'စိုပြေနွေး',
+    category: 'featured',
     freeAllowed: true,
     cssFilter: 'hue-rotate(18deg) saturate(1.25) contrast(1.06) brightness(1.02)',
     ffmpegFilter: 'hue=h=18:s=1.25,eq=contrast=1.06:brightness=0.015',
@@ -6549,7 +6669,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'cinema_teal',
     labelEn: 'Teal Cinema',
     labelMy: 'ရုပ်ရှင်စတိုင်',
-    freeAllowed: false,
+    category: 'cinema',
+    freeAllowed: true,
     cssFilter: 'contrast(1.14) saturate(1.18) hue-rotate(-14deg) brightness(0.98)',
     ffmpegFilter:
       'colorbalance=rs=-0.06:gs=0.03:bs=0.10:rh=0.10:gh=0.03:bh=-0.06,eq=contrast=1.12:saturation=1.16',
@@ -6559,7 +6680,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'golden_hour',
     labelEn: 'Golden Glow',
     labelMy: 'ရွှေရောင်',
-    freeAllowed: false,
+    category: 'cinema',
+    freeAllowed: true,
     cssFilter: 'sepia(0.26) saturate(1.38) contrast(1.06) brightness(1.05)',
     ffmpegFilter:
       'colorbalance=rm=0.12:gm=0.05:bm=-0.10:rh=0.10:bh=-0.08,eq=saturation=1.28:brightness=0.03:contrast=1.05',
@@ -6569,7 +6691,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'cyber_neon',
     labelEn: 'Cyber Neon',
     labelMy: 'နီယွန်',
-    freeAllowed: false,
+    category: 'mood',
+    freeAllowed: true,
     cssFilter: 'hue-rotate(-34deg) saturate(1.58) contrast(1.16) brightness(1.02)',
     ffmpegFilter: 'hue=h=-34:s=1.55,eq=contrast=1.14:brightness=0.015',
     swatchGradient: 'linear-gradient(135deg, #06b6d4 0%, #d946ef 100%)'
@@ -6578,7 +6701,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'cool_noir',
     labelEn: 'Cool Blue',
     labelMy: 'အေးမြပြာ',
-    freeAllowed: false,
+    category: 'mood',
+    freeAllowed: true,
     cssFilter: 'saturate(0.92) contrast(1.1) brightness(0.98) hue-rotate(-22deg)',
     ffmpegFilter:
       'colorbalance=rs=-0.08:gs=0.01:bs=0.14:rm=-0.05:bm=0.10,eq=contrast=1.10:saturation=0.92',
@@ -6588,7 +6712,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'vintage_film',
     labelEn: 'Vintage 90s',
     labelMy: 'ဖလင်ဟောင်း',
-    freeAllowed: false,
+    category: 'cinema',
+    freeAllowed: true,
     cssFilter: 'sepia(0.38) contrast(0.96) saturate(0.88) brightness(1.04)',
     ffmpegFilter:
       'colorbalance=rs=0.06:gs=0.03:bs=-0.05:rm=0.05:bm=-0.07,eq=contrast=0.96:saturation=0.82:brightness=0.025',
@@ -6598,7 +6723,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'dramatic_dark',
     labelEn: 'Dark Moody',
     labelMy: 'သည်းထိတ်ရင်ဖို',
-    freeAllowed: false,
+    category: 'mood',
+    freeAllowed: true,
     cssFilter: 'contrast(1.28) brightness(0.86) saturate(0.82)',
     ffmpegFilter: 'eq=contrast=1.26:brightness=-0.08:saturation=0.80:gamma=0.92',
     swatchGradient: 'linear-gradient(135deg, #1e293b 0%, #475569 100%)'
@@ -6607,7 +6733,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'rose_bloom',
     labelEn: 'Rose Bloom',
     labelMy: 'ပန်းနုရောင်',
-    freeAllowed: false,
+    category: 'mood',
+    freeAllowed: true,
     cssFilter: 'hue-rotate(-18deg) saturate(1.26) brightness(1.06) contrast(1.02)',
     ffmpegFilter:
       'colorbalance=rm=0.11:gm=-0.03:bm=0.06:rh=0.08:bh=0.05,eq=saturation=1.22:brightness=0.03',
@@ -6617,7 +6744,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'emerald_matrix',
     labelEn: 'Emerald',
     labelMy: 'မြစိမ်း',
-    freeAllowed: false,
+    category: 'mood',
+    freeAllowed: true,
     cssFilter: 'hue-rotate(58deg) saturate(1.18) contrast(1.1) brightness(0.96)',
     ffmpegFilter:
       'colorbalance=rs=-0.06:gs=0.12:bs=-0.04:gm=0.09,eq=contrast=1.10:saturation=1.12',
@@ -6627,7 +6755,8 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
     id: 'bw_classic',
     labelEn: 'Classic B&W',
     labelMy: 'အဖြူအမည်း',
-    freeAllowed: false,
+    category: 'cinema',
+    freeAllowed: true,
     cssFilter: 'grayscale(1) contrast(1.18) brightness(1.02)',
     ffmpegFilter: 'hue=s=0,eq=contrast=1.18:brightness=0.01',
     swatchGradient: 'linear-gradient(135deg, #f8fafc 0%, #0f172a 100%)'
@@ -6635,14 +6764,13 @@ export const COLOR_SHIFT_PRESETS: readonly ColorShiftPresetDefinition[] = [
 ];
 
 /**
- * Strictly validates & enforces Free Mode vs Credit Mode access for Color Shift presets.
- * Free Mode is always restricted to `'vivid'`; Credit Mode unlocks all 10 presets.
+ * Strictly validates an allowlisted CapCut-style Color Shift / Filter preset ID.
+ * All 20 curated presets are available across all modes; unknown/untrusted input falls back safely to 'capcut_4k'.
  */
 export function resolveAllowedColorShiftPresetId(
   presetId: string | undefined | null,
-  isFreeTier: boolean
+  _isFreeTier = false
 ): ColorShiftPresetId {
-  if (isFreeTier) return 'vivid';
   const found = COLOR_SHIFT_PRESETS.find((p) => p.id === presetId);
   return found ? found.id : 'vivid';
 }

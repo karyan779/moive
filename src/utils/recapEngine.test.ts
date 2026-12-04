@@ -1911,34 +1911,38 @@ test('Copyright Settings Timed Blur & Timed Text helpers enforce exact time wind
   );
 });
 
-test('10 Color Shift presets enforce 1 Free preset (vivid) and 9 Credit-Only presets, plus Credit-Only Timed Overlays & direct 0:11 entry', () => {
-  // Exactly 10 unique presets
-  assert.equal(COLOR_SHIFT_PRESETS.length, 10);
+test('20 CapCut-style Color Shift presets are unique, allowlisted, available across modes, plus Credit-Only Timed Overlays & direct 0:11 entry', () => {
+  // Exactly 20 unique CapCut-style presets
+  assert.equal(COLOR_SHIFT_PRESETS.length, 20);
   const uniqueIds = new Set(COLOR_SHIFT_PRESETS.map((p) => p.id));
-  assert.equal(uniqueIds.size, 10);
+  assert.equal(uniqueIds.size, 20);
 
-  // Strictly 1 preset allowed in Free Mode (vivid), 9 Credit Mode Only
-  const freePresets = COLOR_SHIFT_PRESETS.filter((p) => p.freeAllowed);
-  const creditOnlyPresets = COLOR_SHIFT_PRESETS.filter((p) => !p.freeAllowed);
-  assert.equal(freePresets.length, 1);
-  assert.equal(freePresets[0].id, 'vivid');
-  assert.equal(creditOnlyPresets.length, 9);
+  // Key CapCut Featured/HD presets exist
+  for (const requiredId of [
+    'capcut_4k',
+    'capcut_8k',
+    'capcut_enhance',
+    'capcut_maldives',
+    'capcut_vivid2',
+    'capcut_hd_cam2'
+  ] as const) {
+    assert.ok(uniqueIds.has(requiredId), `Missing CapCut preset ${requiredId}`);
+  }
 
-  // Every preset has non-empty CSS filter, safe FFmpeg filter, and swatch gradient
+  // Every preset has non-empty CSS filter, safe FFmpeg filter, category, and swatch gradient
   for (const preset of COLOR_SHIFT_PRESETS) {
     assert.ok(preset.cssFilter.length > 5, `Preset ${preset.id} missing cssFilter`);
     assert.ok(preset.ffmpegFilter.length > 5, `Preset ${preset.id} missing ffmpegFilter`);
     assert.ok(preset.swatchGradient.includes('gradient'), `Preset ${preset.id} missing swatchGradient`);
-    // Free Mode always forces 'vivid'
-    assert.equal(resolveAllowedColorShiftPresetId(preset.id, true), 'vivid');
-    // Credit Mode unlocks every preset
+    assert.ok(['featured', 'hd', 'cinema', 'mood'].includes(preset.category));
+    assert.equal(resolveAllowedColorShiftPresetId(preset.id, true), preset.id);
     assert.equal(resolveAllowedColorShiftPresetId(preset.id, false), preset.id);
   }
 
   // Unknown or untrusted filter string falls back safely to vivid allowlist entry
   assert.equal(resolveAllowedColorShiftPresetId('invalid;rm -rf /', false), 'vivid');
   assert.equal(resolveColorShiftPreset('bw_classic', false).ffmpegFilter, 'hue=s=0,eq=contrast=1.18:brightness=0.01');
-  assert.equal(resolveColorShiftPreset('bw_classic', true).id, 'vivid');
+  assert.equal(resolveColorShiftPreset('capcut_4k', true).id, 'capcut_4k');
 
   // Timed Blur & Timed Add Text are strictly Credit Mode Only
   assert.equal(isTimedOverlayFeatureAllowed(true), false);

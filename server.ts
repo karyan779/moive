@@ -137,7 +137,12 @@ import {
   buildSceneTransformPosterPrompt,
   selectBestFramesByIndices,
   normalizeDirectorAnalysisResult,
-  type ThumbnailDirectorAnalysis
+  parseSafeLocalVideoFilename,
+  clampThumbnailIntroDuration,
+  resolveThumbnailPrependDimensions,
+  buildThumbnailPrependFfmpegFilter,
+  type ThumbnailDirectorAnalysis,
+  type ThumbnailPrependFitMode
 } from './src/utils/thumbnailStudio.ts';
 import { createOriginalRecapRouter } from './src/originalRecapAutoFlow/originalRecapRouter.ts';
 import { resolveOriginalRecapVoiceSpec } from './src/originalRecapAutoFlow/promptsAndRules.ts';
@@ -6777,6 +6782,7 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
   app.post('/api/recap/suggest-titles', async (req, res) => {
     const {
       isFreeMode = true,
+      allowAllModes = false,
       userGeminiApiKey,
       scriptText = '',
       cues = [],
@@ -6789,9 +6795,12 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       scanFrames = [],
       jobId,
       localUploadId,
-      videoDuration = 30
+      videoDuration = 30,
+      excludeTitles = [],
+      regenerate = false
     } = (req.body || {}) as {
       isFreeMode?: boolean;
+      allowAllModes?: boolean;
       userGeminiApiKey?: string;
       scriptText?: string;
       cues?: Array<{ text: string }>;
@@ -6805,9 +6814,11 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       jobId?: string | null;
       localUploadId?: string | null;
       videoDuration?: number;
+      excludeTitles?: string[];
+      regenerate?: boolean;
     };
 
-    if (isFreeMode) {
+    if (isFreeMode && !allowAllModes) {
       res.status(403).json({
         ok: false,
         errorCode: 'CREDIT_MODE_REQUIRED',
@@ -6815,6 +6826,13 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       });
       return;
     }
+
+    const normalizedExcluded = Array.isArray(excludeTitles)
+      ? excludeTitles
+          .map((t) => stripPartSuffixFromTitle(String(t || '').trim()))
+          .filter((t) => t.length >= 2)
+          .slice(0, 20)
+      : [];
 
     const localBaseline = normalizeDirectorAnalysisResult({
       raw: null,
@@ -6825,6 +6843,37 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       partNumber,
       aspectRatio
     });
+
+    // When regenerating locally without AI, rotate diverse viral Burmese title variants so user gets fresh options
+    const rotateLocalFallbackTitles = (base: ThumbnailDirectorAnalysis): ThumbnailDirectorAnalysis => {
+      if (!regenerate && normalizedExcluded.length === 0) return base;
+      const excludedSet = new Set(normalizedExcluded.map((t) => t.toLowerCase()));
+      const extraPool = [
+        'မထင်မှတ်ထားတဲ့ နောက်ကွယ်က လျှို့ဝှက်ဇာတ်ကြောင်း',
+        'တစ်ကားလုံး ရင်တထိတ်ထိတ် ကြည့်ရမယ့် အလှည့်အပြောင်း',
+        'ဘယ်သူမှ မသိခဲ့တဲ့ ကြောက်မက်ဖွယ် အဖြစ်မှန်',
+        'နောက်ဆုံးအချိန်မှာမှ ပေါ်လာတဲ့ လျှို့ဝှက်ချက်ကြီး',
+        'အားလုံးကို အံ့သြတုန်လှုပ်သွားစေမယ့် ဇာတ်သိမ်းပိုင်း',
+        'ကံကြမ္မာကို ပြောင်းပြန်လှန်ပစ်လိုက်တဲ့ ညတစ်ည',
+        'လှည့်ကွက်တွေပြည့်နေတဲ့ စိတ်လှုပ်ရှားဖွယ် ဇာတ်လမ်း',
+        'အသက်ရှူမှားလောက်အောင် ပြင်းထန်တဲ့ ထိပ်တိုက်တွေ့ဆုံမှု',
+        'အတိတ်ရဲ့ အရိပ်မည်းကြီး ပြန်လည်နိုးထလာတဲ့အခါ',
+        'သစ္စာဖောက်မှုနဲ့ လက်စားချေမှုကြားက မုန်တိုင်း'
+      ];
+      const freshCandidates = [...base.suggested_titles, ...extraPool].filter(
+        (t) => !excludedSet.has(t.toLowerCase())
+      );
+      const uniqueFresh = Array.from(new Set(freshCandidates));
+      const picked =
+        uniqueFresh.length >= 5
+          ? uniqueFresh.slice(0, 5)
+          : Array.from(new Set([...uniqueFresh, ...extraPool])).slice(0, 5);
+      return {
+        ...base,
+        suggested_titles: picked,
+        selected_title: picked[0] || base.selected_title
+      };
+    };
 
     const freeKey = String(userGeminiApiKey || '').trim();
     const cueSummary = Array.isArray(cues)
@@ -6907,18 +6956,7 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
     }
 
     const askDirectorWithAi = async (ai: GoogleGenAI): Promise<ThumbnailDirectorAnalysis> => {
-      const langInstruction =
-        targetLanguage === 'my'
-          ? 'natural spoken/written Burmese (Myanmar Unicode)'
-          : targetLanguage === 'th'
-            ? 'Thai'
-            : targetLanguage === 'ja'
-              ? 'Japanese'
-              : targetLanguage === 'ko'
-                ? 'Korean'
-                : targetLanguage === 'zh'
-                  ? 'Chinese'
-                  : 'English';
+      const langInstruction = '100% natural spoken/written Burmese (Myanmar Unicode script ONLY — ZERO English, Chinese, Korean, Thai, or Romanized words)';
       const styleDef = SCRIPT_STYLE_PROMPTS[scriptStyle] || SCRIPT_STYLE_PROMPTS.narrator;
       const frameIndexList = visualFrames
         .map((f) => `Frame ${f.index} (${f.timeSec}s - ${f.label})`)
@@ -6937,8 +6975,12 @@ Strict Video-Scan & Title Rules:
 3. "detected_genre_burmese": Short 2-4 word Burmese genre/topic tag based on what is actually in the video (e.g. "သရဲ / ဖုတ်ကောင်", "တရားရုံး / ဒရာမာ", "အက်ရှင် / လျှို့ဝှက်", "ကျိန်စာ / သည်းထိတ်ရင်ဖို").
 4. "visual_hook_summary": One brief Burmese phrase describing the strongest iconic visual seen in the frames.
 5. "summary_burmese": Write a crisp 2-sentence plot summary in Burmese (Myanmar Unicode) strictly grounded in what happens in the frames/script. Never invent unrelated plot details.
-6. "suggested_titles": Provide 5 razor-sharp, plot-specific, click-worthy recap titles in ${langInstruction} tailored to THIS exact video's characters, setting, and central hook (like a real viral Myanmar movie recap creator: mix a direct punchy title translation, a vivid visual-hook title like "ကျောကုန်းပေါ်က သွေးစာလုံး ကျိန်စာ", and a character-conflict title). NEVER output generic boilerplate like "မထင်မှတ်ထားတဲ့ ဇာတ်လမ်း". Keep each title punchy (under 14 words, ideal for a movie poster headline). DO NOT put "အပိုင်း (၁)" or "Part 1" inside the titles.
-7. "selected_title": Choose the single strongest, most poster-worthy headline from your 5 suggested_titles.
+6. "suggested_titles": Provide EXACTLY 5 razor-sharp, plot-specific, click-worthy recap titles written STRICTLY IN BURMESE ONLY (${langInstruction}) tailored to THIS exact video's characters, setting, and central hook (like a real viral Myanmar movie recap creator: mix a direct punchy Burmese title, a vivid visual-hook title like "ကျောကုန်းပေါ်က သွေးစာလုံး ကျိန်စာ", and a character-conflict title). STRICT BURMESE-ONLY RULE: Every single one of the 5 titles MUST use Myanmar Unicode script ONLY — NEVER include English, Chinese, Thai, Korean, or Latin words/brackets inside any of the 5 titles, even if the video or script is in another language. NEVER output generic boilerplate like "မထင်မှတ်ထားတဲ့ ဇာတ်လမ်း". Keep each title punchy (under 14 words, ideal for a movie poster headline). DO NOT put "အပိုင်း (၁)" or "Part 1" inside the titles.${
+        normalizedExcluded.length > 0 || regenerate
+          ? `\n   IMPORTANT REGENERATION RULE: Generate 5 COMPLETELY NEW, FRESH, CREATIVE Burmese-only titles! Do NOT repeat or slightly reword any of these previously rejected titles: ${normalizedExcluded.map((t) => `"${t}"`).join(', ') || '(invent 5 brand-new viral Burmese alternatives)'}.`
+          : ''
+      }
+7. "selected_title": Choose the single strongest, most poster-worthy Burmese-only headline from your 5 suggested_titles (Myanmar Unicode ONLY).
 8. "best_frame_indices": Pick 3 distinct integer indices (0 to ${Math.max(0, visualFrames.length - 1)}) from the attached frames that showcase the BEST iconic hero character / dramatic focal scene to turn into a movie poster. Strongly avoid black frames, blurry transitions, or pure text-only title cards — prefer clear, intense character/scene shots!
 9. "scene_descriptions_en": Write 3 ultra-specific PHOTOREALISTIC LIVE-ACTION film photography descriptions matching each of your 3 chosen scenes (in the same order as best_frame_indices) — describe the REAL person's appearance, pose, clothing, iconic physical marks/props (e.g. cracked skin, crimson characters on bare back, courtroom bench, hospital corridor), and exact setting visible in that frame, plus realistic 35mm theatrical lighting and subtle sparks. NEVER output abstract metaphors (like umbrella in rain, cartoon silhouettes, or fantasy flames) and NEVER mention copyrighted movie/actor names.`;
 
@@ -7027,16 +7069,14 @@ Strict Video-Scan & Title Rules:
 
     try {
       let aiResult: ThumbnailDirectorAnalysis | null = null;
-      if (isFreeMode) {
-        if (freeKey) {
-          aiResult = await askDirectorWithAi(
-            new GoogleGenAI({
-              apiKey: freeKey,
-              httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-            })
-          );
-        }
-      } else {
+      if (isFreeMode && freeKey) {
+        aiResult = await askDirectorWithAi(
+          new GoogleGenAI({
+            apiKey: freeKey,
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+          })
+        );
+      } else if (!isFreeMode || allowAllModes) {
         const poolRes = await executeWithGeminiKeyPool((ai) => askDirectorWithAi(ai));
         if (poolRes?.result) {
           aiResult = poolRes.result;
@@ -7060,7 +7100,7 @@ Strict Video-Scan & Title Rules:
                     {
                       role: 'system',
                       content:
-                        'You are an expert Myanmar Movie Recap Director. Return ONLY valid JSON with keys: original_title, detected_genre_burmese, summary_burmese, suggested_titles (array of 5 catchy natural Burmese titles under 14 words, NO "အပိုင်း" suffix), selected_title, scene_descriptions_en (array of 3 specific photorealistic live-action English film still descriptions grounded strictly in the story — NO cartoons, NO umbrellas, NO unrelated scenes).'
+                        'You are an expert Myanmar Movie Recap Director. Return ONLY valid JSON with keys: original_title, detected_genre_burmese, summary_burmese, suggested_titles (array of EXACTLY 5 catchy natural Burmese-ONLY titles in Myanmar Unicode under 14 words, ZERO English/Chinese/Latin words, NO "အပိုင်း" suffix), selected_title (Myanmar Unicode ONLY), scene_descriptions_en (array of 3 specific photorealistic live-action English film still descriptions grounded strictly in the story — NO cartoons, NO umbrellas, NO unrelated scenes).'
                     },
                     {
                       role: 'user',
@@ -7137,13 +7177,170 @@ Strict Video-Scan & Title Rules:
       );
     }
 
+    const finalFallback = rotateLocalFallbackTitles(localBaseline);
     res.json({
       ok: true,
-      ...localBaseline,
-      titles: localBaseline.suggested_titles,
+      ...finalFallback,
+      titles: finalFallback.suggested_titles,
       scannedFrameCount: visualFrames.length,
       source: 'fallback'
     });
+  });
+
+  // Prepend a user-uploaded Thumbnail image cleanly to the front of ANY finished recap MP4 (all modes)
+  app.post('/api/recap/prepend-thumbnail', async (req, res) => {
+    const {
+      videoUrl = '',
+      filename = '',
+      thumbnailDataUrl = '',
+      fitMode = 'crop',
+      introDurationSec = 1.5,
+      aspectRatio = 'original'
+    } = (req.body || {}) as {
+      videoUrl?: string;
+      filename?: string;
+      thumbnailDataUrl?: string;
+      fitMode?: ThumbnailPrependFitMode;
+      introDurationSec?: number;
+      aspectRatio?: string;
+    };
+
+    const safeVideoName = parseSafeLocalVideoFilename(videoUrl || filename);
+    if (!safeVideoName) {
+      res.status(400).json({
+        ok: false,
+        error: 'Valid local recap MP4 filename or URL is required.'
+      });
+      return;
+    }
+
+    const srcVideoPath = path.join(JOBS_TEMP_DIR, safeVideoName);
+    if (!fs.existsSync(srcVideoPath)) {
+      res.status(404).json({
+        ok: false,
+        error: 'Recap MP4 file not found on server (it may have expired). Please regenerate or re-export.'
+      });
+      return;
+    }
+
+    const imgMatch = String(thumbnailDataUrl || '').match(
+      /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i
+    );
+    if (!imgMatch) {
+      res.status(400).json({
+        ok: false,
+        error: 'Please upload a valid PNG, JPG, or WebP thumbnail image.'
+      });
+      return;
+    }
+
+    const imgExt = imgMatch[1].toLowerCase() === 'jpeg' ? 'jpg' : imgMatch[1].toLowerCase();
+    const imgBuf = Buffer.from(imgMatch[2].replace(/\s+/g, ''), 'base64');
+    if (imgBuf.length < 200 || imgBuf.length > 25 * 1024 * 1024) {
+      res.status(400).json({
+        ok: false,
+        error: 'Thumbnail image size must be between 200 bytes and 25 MB.'
+      });
+      return;
+    }
+
+    const reqTag = `thumbcover_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const tempThumbPath = path.join(JOBS_TEMP_DIR, `${reqTag}_img.${imgExt}`);
+    const outFilename = `${reqTag}.mp4`;
+    const outVideoPath = path.join(JOBS_TEMP_DIR, outFilename);
+
+    try {
+      fs.writeFileSync(tempThumbPath, imgBuf);
+
+      const srcMeta = await probeVideoDimensions(srcVideoPath);
+      const { width: targetW, height: targetH } = resolveThumbnailPrependDimensions({
+        srcW: srcMeta.width,
+        srcH: srcMeta.height,
+        targetAspectRatio: aspectRatio
+      });
+      const safeFitMode: ThumbnailPrependFitMode = fitMode === 'pad' ? 'pad' : 'crop';
+      const safeIntroDur = clampThumbnailIntroDuration(introDurationSec);
+
+      const { filterComplex, videoMap, audioMap } = buildThumbnailPrependFfmpegFilter({
+        targetW,
+        targetH,
+        targetFps: 30,
+        introDurationSec: safeIntroDur,
+        fitMode: safeFitMode,
+        hasMainAudio: srcMeta.hasAudio
+      });
+
+      const ffArgs: string[] = [
+        '-y',
+        '-loop',
+        '1',
+        '-t',
+        String(safeIntroDur),
+        '-i',
+        tempThumbPath,
+        '-i',
+        srcVideoPath,
+        '-filter_complex',
+        filterComplex,
+        '-map',
+        videoMap
+      ];
+      if (audioMap) {
+        ffArgs.push('-map', audioMap);
+      }
+      ffArgs.push(
+        '-c:v',
+        'libx264',
+        '-preset',
+        'fast',
+        '-crf',
+        '20',
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart'
+      );
+      if (audioMap) {
+        ffArgs.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2');
+      } else {
+        ffArgs.push('-an');
+      }
+      ffArgs.push(outVideoPath);
+
+      await execFileAsync('ffmpeg', ffArgs, { timeout: 240_000 });
+
+      if (!fs.existsSync(outVideoPath) || fs.statSync(outVideoPath).size < 1024) {
+        throw new Error('Merged thumbnail MP4 output was empty.');
+      }
+
+      const outMeta = await probeVideoDimensions(outVideoPath);
+      res.json({
+        ok: true,
+        outputVideoUrl: `/api/recap/video/${encodeURIComponent(outFilename)}`,
+        filename: outFilename,
+        width: outMeta.width,
+        height: outMeta.height,
+        durationSec: outMeta.durationSec,
+        introDurationSec: safeIntroDur,
+        hasAudio: outMeta.hasAudio
+      });
+    } catch (err) {
+      console.error('[prepend-thumbnail] FFmpeg merge failed:', err);
+      try {
+        if (fs.existsSync(outVideoPath)) fs.unlinkSync(outVideoPath);
+      } catch {}
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Thumbnail + Video merge failed: ${err.message.slice(0, 220)}`
+            : 'Thumbnail + Video merge failed.'
+      });
+    } finally {
+      try {
+        if (fs.existsSync(tempThumbPath)) fs.unlinkSync(tempThumbPath);
+      } catch {}
+    }
   });
 
   // Generate 3 dramatic AI Movie Poster artworks by transforming REAL video scenes via Gemini Image-to-Image (strictly Free Key vs Credit Pool isolated)

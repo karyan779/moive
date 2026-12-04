@@ -99,6 +99,8 @@ import { playUiSound } from '../utils/soundEffects';
 import { DarkSelectMenu, type DarkSelectOption } from './DarkSelectMenu';
 import { CanvasVideoEditor } from './CanvasVideoEditor';
 import { CopyrightTimedOverlaysPanel } from './CopyrightTimedOverlaysPanel';
+import { PostRecapThumbnailCoverPanel } from './PostRecapThumbnailCoverPanel';
+import { CapCutFilterGrid } from './CapCutFilterGrid';
 import {
   WORKER_CONTROL_BOUNDS,
   WORKER_SPEED_PRESETS,
@@ -485,6 +487,8 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   const [result, setResult] = useState<OriginalRecapResult | null>(null);
   const [outputVideoUrl, setOutputVideoUrl] = useState<string>('');
   const [baseOutputVideoUrl, setBaseOutputVideoUrl] = useState<string>('');
+  const [preThumbOutputVideoUrl, setPreThumbOutputVideoUrl] = useState<string>('');
+  const [showSetupAfterResult, setShowSetupAfterResult] = useState<boolean>(false);
   const [exportAspectRatio, setExportAspectRatio] = useState<ResizeExportAspectRatio>('original');
   const [exportFitMode, setExportFitMode] = useState<FramingFitMode>('pad');
   const [exportOutputHD, setExportOutputHD] = useState<boolean>(false);
@@ -1362,7 +1366,12 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
           scriptStyle,
           narrationTone,
           targetLength,
-          targetDurationSec,
+          targetDurationSec:
+            targetLength === 'Original'
+              ? effectiveSourceDurationSec > 0
+                ? Math.round(effectiveSourceDurationSec)
+                : undefined
+              : targetDurationSec,
           originalAudioVolume,
           backgroundMusicVolume,
           sfxVolume,
@@ -1476,6 +1485,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
       if (!resp.ok || !data?.ok || !data.outputVideoUrl) {
         throw new Error(data?.error || 'Failed to resize video.');
       }
+      setPreThumbOutputVideoUrl('');
       setOutputVideoUrl(data.outputVideoUrl);
       setAppliedExportKey(desiredKey);
       setAppliedExportDims(
@@ -1983,28 +1993,40 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                   <p className="text-xs text-red-600 dark:text-red-400">{mp4DownloadError}</p>
                 )}
 
-                {logs.length > 0 && (
-                  <div className="space-y-2 pt-1 border-t border-stone-200/70 dark:border-slate-800/80">
-                    <button
-                      type="button"
-                      onClick={() => setShowLogs((v) => !v)}
-                      className="flex min-h-[36px] w-full items-center justify-between rounded-xl border border-stone-200/80 dark:border-slate-800 bg-stone-50/70 dark:bg-[#111722] px-3 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-stone-300 dark:hover:border-slate-700 cursor-pointer"
-                    >
-                      <span>
-                        {uiLang === 'my' ? 'အသေးစိတ်မှတ်တမ်း (Log)' : 'Details (log)'} ({logs.length})
-                      </span>
-                      <ChevronDown
-                        className={`size-4 text-stone-400 transition-transform ${showLogs ? 'rotate-180' : ''}`}
-                      />
-                    </button>
-                    {showLogs && (
-                      <div className="max-h-40 overflow-y-auto rounded-xl border border-stone-200/80 dark:border-slate-800 bg-stone-950 p-3 font-mono text-[11px] leading-relaxed text-slate-300 space-y-1">
-                        {logs.map((line, i) => (
-                          <div key={i}>{line}</div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                {outputVideoUrl && (
+                  <PostRecapThumbnailCoverPanel
+                    uiLang={uiLang}
+                    baseVideoUrl={preThumbOutputVideoUrl || outputVideoUrl}
+                    videoAspectRatio={exportAspectRatio === 'original' ? aspectRatio : exportAspectRatio}
+                    scriptText={result.sentences.join(' ') || result.masterSummary || ''}
+                    cues={result.subtitleTimeline.map((c) => ({ text: c.text }))}
+                    initialTitle={result.title || ''}
+                    initialPartNumber={seriesContinuity ? seriesContinuity.partNumber : 1}
+                    targetLanguage={targetLanguage}
+                    videoDurationSec={
+                      result.subtitleTimeline.length > 0
+                        ? result.subtitleTimeline[result.subtitleTimeline.length - 1]?.endSec || 30
+                        : 30
+                    }
+                    isFreeMode={false}
+                    modeTag="pro_director"
+                    variant="inline"
+                    onMergedVideoReady={(mergedUrl, meta) => {
+                      if (!preThumbOutputVideoUrl) {
+                        setPreThumbOutputVideoUrl(outputVideoUrl);
+                      }
+                      setOutputVideoUrl(mergedUrl);
+                      if (meta?.width && meta?.height) {
+                        setAppliedExportDims({ outW: meta.width, outH: meta.height });
+                      }
+                    }}
+                    onRevertToBaseVideo={() => {
+                      if (preThumbOutputVideoUrl) {
+                        setOutputVideoUrl(preThumbOutputVideoUrl);
+                        setPreThumbOutputVideoUrl('');
+                      }
+                    }}
+                  />
                 )}
               </div>
             ) : videoPreviewUrl ? (
@@ -2107,9 +2129,46 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
             )}
           </section>
 
-          {/* CONTROLS COLUMN (5 cols on desktop, below video on mobile): Clean 3-Tab Studio Configuration */}
+          {/* CONTROLS COLUMN (5 cols on desktop, below video on mobile): Collapses cleanly once recap completes so Thumbnail Cover workspace stays uncluttered */}
           <section aria-label="Pro Director Studio Controls" className="lg:col-span-5 min-w-0 space-y-4">
+            {result && !isRunning && !showSetupAfterResult ? (
+              <div className="rounded-2xl border border-stone-200/90 dark:border-slate-800/80 bg-white dark:bg-[#0D1117] p-4">
+                <button
+                  type="button"
+                  data-testid="director-expand-setup-after-result-btn"
+                  onClick={() => {
+                    playUiSound('select');
+                    setShowSetupAfterResult(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] px-3.5 py-2.5 text-left text-xs font-bold text-stone-800 dark:text-slate-100 hover:border-amber-500/70 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Sliders className="size-4 text-amber-500 shrink-0" />
+                    <span>
+                      {uiLang === 'my'
+                        ? 'Recap အသစ်အတွက် ချိန်ညှိမှုများ ဖွင့်မည် (ဇာတ်ညွှန်း · Filter · စာတန်းထိုး)'
+                        : 'Open Setup Settings for Next Recap (Story · Filters · Subtitles)'}
+                    </span>
+                  </span>
+                  <ChevronDown className="size-4 text-stone-400 shrink-0" />
+                </button>
+              </div>
+            ) : (
+            <>
             <div className="rounded-2xl border border-stone-200/90 dark:border-slate-800/80 bg-white dark:bg-[#0D1117] p-4 space-y-4">
+              {result && !isRunning && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playUiSound('select');
+                    setShowSetupAfterResult(false);
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl border border-stone-200/80 dark:border-slate-800 bg-stone-50 dark:bg-[#111722] px-3 py-1.5 text-[11px] font-semibold text-stone-600 dark:text-slate-300 hover:border-amber-500/60 cursor-pointer"
+                >
+                  <span>{uiLang === 'my' ? 'ချိန်ညှိမှုများ ပြန်ပိတ်မည်' : 'Hide Setup Settings'}</span>
+                  <ChevronDown className="size-3.5 rotate-180 text-stone-400" />
+                </button>
+              )}
               {/* Segmented Tab Bar */}
               <div
                 role="tablist"
@@ -3217,44 +3276,21 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       ))}
                     </div>
 
-                    {/* Color Shift Presets Grid */}
-                    {colorShiftEnabled && (
-                      <div className="mt-3 space-y-1.5">
-                        <span className="block text-[11px] font-medium text-stone-500 dark:text-slate-400">
-                          {uiLang === 'my' ? 'အရောင် Preset ရွေးချယ်ပါ' : 'Color Shift Preset'}
-                        </span>
-                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
-                          {COLOR_SHIFT_PRESETS.map((preset) => {
-                            const active = colorShiftPreset === preset.id;
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                data-testid={`director-color-${preset.id}`}
-                                disabled={isRunning}
-                                onClick={() => {
-                                  playUiSound('select');
-                                  setColorShiftPreset(preset.id);
-                                }}
-                                className={`flex flex-col items-center gap-1 rounded-lg border p-1.5 text-center transition-colors cursor-pointer ${
-                                  active
-                                    ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                                    : 'border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] text-stone-600 dark:text-slate-300'
-                                }`}
-                              >
-                                <span
-                                  className="h-3.5 w-full rounded"
-                                  style={{ background: preset.swatchGradient }}
-                                />
-                                <span className="w-full truncate text-[10px] font-semibold">
-                                  {preset.labelEn}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
+                    {/* CapCut-Style 20 Video Filters Grid (Live Preview + FFmpeg Render) */}
+                    <div className="mt-3">
+                      <CapCutFilterGrid
+                        uiLang={uiLang}
+                        enabled={colorShiftEnabled}
+                        selectedPresetId={colorShiftPreset}
+                        disabled={isRunning}
+                        testIdPrefix="director-color"
+                        onSelectNone={() => setColorShiftEnabled(false)}
+                        onSelectPreset={(presetId) => {
+                          setColorShiftEnabled(true);
+                          setColorShiftPreset(presetId);
+                        }}
+                      />
+                    </div>
 
                     {/* Watermark Blur Box Sliders (synced with CanvasVideoEditor drag box) */}
                     {blurWatermark && (
@@ -4118,6 +4154,8 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                 </>
               )}
             </button>
+            </>
+            )}
           </section>
         </div>
 

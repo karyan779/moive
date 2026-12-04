@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   toMyanmarNumeral,
   formatPartBadgeLabel,
@@ -19,6 +23,12 @@ import {
   resolveThumbnailDimensions,
   resolveThumbnailFontOption,
   resolveThumbnailColorPreset,
+  buildGeminiThumbnailPromptSuite,
+  sanitizeBurmeseTitle,
+  parseSafeLocalVideoFilename,
+  clampThumbnailIntroDuration,
+  resolveThumbnailPrependDimensions,
+  buildThumbnailPrependFfmpegFilter,
   THUMBNAIL_FONT_OPTIONS,
   THUMBNAIL_COLOR_PRESETS,
   POSTER_THEME_SPECS,
@@ -259,3 +269,268 @@ test('THUMBNAIL_FONT_OPTIONS (4 fonts) and THUMBNAIL_COLOR_PRESETS (6 3D colors)
   assert.equal(part2.titleFontId, 'noto_serif');
   assert.equal(part2.titleColorId, 'inferno_crimson');
 });
+
+test('buildGeminiThumbnailPromptSuite generates all 6 Gemini App prompts with synced Title, Part, and Aspect Ratio', () => {
+  const suitePart2 = buildGeminiThumbnailPromptSuite({
+    selectedTitle: 'ကျောကုန်းပေါ်က သွေးစာလုံး ကျိန်စာ — အပိုင်း (၁)',
+    partNumber: 2,
+    aspectRatio: '16:9',
+    storySummary: 'လူငယ်တစ်ယောက်ရဲ့ ကျောပေါ်မှာ ထူးဆန်းတဲ့ သွေးစာလုံးတွေ ပေါ်လာပြီး ကျိန်စာစတင်ခဲ့ပါတယ်။'
+  });
+
+  assert.equal(suitePart2.length, 6);
+  const ids = suitePart2.map((p) => p.id);
+  assert.deepEqual(ids, [
+    'gemini_video_my',
+    'gemini_video_en_cinema',
+    'gemini_video_thriller',
+    'gemini_video_drama',
+    'gemini_video_split',
+    'gemini_video_clean'
+  ]);
+
+  // First 5 styles MUST include clean Burmese title, Part 2 (အပိုင်း (၂)), and 16:9 ratio,
+  // and MUST NEVER inject generic corridor/hallway boilerplate even if a fallback sceneHint is passed!
+  const poisonedSuite = buildGeminiThumbnailPromptSuite({
+    selectedTitle: 'ကျောကုန်းပေါ်က သွေးစာလုံး ကျိန်စာ — အပိုင်း (၁)',
+    partNumber: 2,
+    aspectRatio: '16:9',
+    sceneHint: 'shocked Asian protagonist standing inside a dimly lit eerie corridor under cold fluorescent shadows'
+  });
+  const uniquePromptTexts = new Set(poisonedSuite.map((p) => p.prompt));
+  assert.equal(uniquePromptTexts.size, 6, 'All 6 Gemini prompts must be distinct');
+
+  for (const item of poisonedSuite.slice(0, 5)) {
+    assert.ok(
+      item.prompt.includes('ကျောကုန်းပေါ်က သွေးစာလုံး ကျိန်စာ'),
+      `${item.id} missing clean title`
+    );
+    assert.ok(item.prompt.includes('အပိုင်း (၂)'), `${item.id} missing Part 2 badge`);
+    assert.ok(item.prompt.includes('16:9'), `${item.id} missing 16:9 aspect ratio`);
+    assert.ok(
+      !item.prompt.includes('dimly lit eerie corridor') && !item.prompt.includes('cold fluorescent'),
+      `${item.id} must NEVER inject generic corridor fallback text`
+    );
+  }
+
+  // Clean artwork style must enforce zero text and real video fidelity
+  const cleanArt = suitePart2[5];
+  assert.ok(cleanArt.prompt.includes('STRICTLY ZERO TEXT'));
+  assert.ok(cleanArt.prompt.includes('16:9'));
+  assert.ok(!cleanArt.prompt.includes('dimly lit eerie corridor'));
+
+  // Part null omits part badge cleanly
+  const suiteNoPart = buildGeminiThumbnailPromptSuite({
+    selectedTitle: 'နောက်ဆုံးအခန်းက လျှို့ဝှက်ချက်',
+    partNumber: null,
+    aspectRatio: '9:16'
+  });
+  assert.ok(suiteNoPart[0].prompt.includes('နောက်ဆုံးအခန်းက လျှို့ဝှက်ချက်'));
+  assert.ok(!suiteNoPart[0].prompt.includes('အပိုင်း ('));
+  assert.ok(suiteNoPart[0].prompt.includes('9:16'));
+});
+
+test('parseSafeLocalVideoFilename, clampThumbnailIntroDuration, and resolveThumbnailPrependDimensions validate safely', () => {
+  assert.equal(parseSafeLocalVideoFilename('/api/recap/video/recap_123.mp4'), 'recap_123.mp4');
+  assert.equal(
+    parseSafeLocalVideoFilename('/api/original-recap/video/orig_456.mp4?dl=1&name=test.mp4'),
+    'orig_456.mp4'
+  );
+  assert.equal(parseSafeLocalVideoFilename('clip-ok_1.mp4'), 'clip-ok_1.mp4');
+  assert.equal(parseSafeLocalVideoFilename('../secret.mp4'), null);
+  assert.equal(parseSafeLocalVideoFilename('/api/recap/video/sub/dir.mp4'), null);
+  assert.equal(parseSafeLocalVideoFilename('/api/recap/video/file.mkv'), null);
+  assert.equal(parseSafeLocalVideoFilename('https://evil.example/video.mp4'), null);
+
+  assert.equal(clampThumbnailIntroDuration(0.1), 0.3);
+  assert.equal(clampThumbnailIntroDuration(1.5), 1.5);
+  assert.equal(clampThumbnailIntroDuration(12), 5.0);
+
+  assert.deepEqual(
+    resolveThumbnailPrependDimensions({ srcW: 720, srcH: 1280, targetAspectRatio: 'original' }),
+    { width: 720, height: 1280 }
+  );
+  assert.deepEqual(
+    resolveThumbnailPrependDimensions({ srcW: 720, srcH: 1280, targetAspectRatio: '16:9' }),
+    { width: 1280, height: 720 }
+  );
+  assert.deepEqual(
+    resolveThumbnailPrependDimensions({ srcW: 1080, srcH: 1920, targetAspectRatio: '1:1' }),
+    { width: 1080, height: 1080 }
+  );
+});
+
+test('REAL FFmpeg thumbnail prepend produces exact target dimensions, preserves audio, and adds intro duration cleanly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw_thumb_prepend_test_'));
+  try {
+    const srcVideo = path.join(tmpDir, 'main.mp4');
+    const thumbPng = path.join(tmpDir, 'thumb.png');
+    const outCrop = path.join(tmpDir, 'merged_crop.mp4');
+    const outPad = path.join(tmpDir, 'merged_pad.mp4');
+
+    // Create 2.0s 720x1280 MP4 with stereo 44.1kHz AAC audio
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=navy:s=720x1280:r=30:d=2.0',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:sample_rate=44100:duration=2.0',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-ac',
+        '2',
+        '-ar',
+        '44100',
+        srcVideo
+      ],
+      { stdio: 'pipe' }
+    );
+
+    // Create 1280x720 landscape PNG thumbnail to verify portrait 720x1280 adaptation for BOTH crop and pad
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc=size=1280x720:duration=0.1:rate=1',
+        '-frames:v',
+        '1',
+        thumbPng
+      ],
+      { stdio: 'pipe' }
+    );
+
+    for (const [mode, outPath] of [
+      ['crop', outCrop],
+      ['pad', outPad]
+    ] as const) {
+      const { filterComplex, videoMap, audioMap } = buildThumbnailPrependFfmpegFilter({
+        targetW: 720,
+        targetH: 1280,
+        targetFps: 30,
+        introDurationSec: 1.5,
+        fitMode: mode,
+        hasMainAudio: true
+      });
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loop',
+          '1',
+          '-t',
+          '1.5',
+          '-i',
+          thumbPng,
+          '-i',
+          srcVideo,
+          '-filter_complex',
+          filterComplex,
+          '-map',
+          videoMap,
+          '-map',
+          audioMap!,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-ar',
+          '44100',
+          '-ac',
+          '2',
+          outPath
+        ],
+        { stdio: 'pipe' }
+      );
+
+      const probeJson = JSON.parse(
+        execFileSync(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-show_entries',
+            'stream=codec_type,width,height:format=duration',
+            '-of',
+            'json',
+            outPath
+          ],
+          { encoding: 'utf8' }
+        )
+      );
+      const vStream = probeJson.streams.find((s: any) => s.codec_type === 'video');
+      const aStream = probeJson.streams.find((s: any) => s.codec_type === 'audio');
+      const durationSec = Number(probeJson.format.duration);
+
+      assert.equal(vStream?.width, 720, `${mode} width mismatch`);
+      assert.equal(vStream?.height, 1280, `${mode} height mismatch`);
+      assert.ok(aStream, `${mode} missing audio stream`);
+      assert.ok(
+        durationSec >= 3.25 && durationSec <= 3.75,
+        `${mode} expected ~3.50s (1.5s thumb + 2.0s main), got ${durationSec}s`
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeBurmeseTitle, extractLocalFallbackTitles, and normalizeDirectorAnalysisResult enforce 5 strictly Burmese-only titles', () => {
+  assert.equal(sanitizeBurmeseTitle('The Shadow Revenge Movie'), '');
+  assert.equal(sanitizeBurmeseTitle('《怨尸》 Horror Film'), '');
+  assert.equal(
+    sanitizeBurmeseTitle('ကျောကုန်းပေါ်က သွေးစာလုံး ကျိန်စာ (The Blood Curse)'),
+    'ကျောကုန်းပေါ်က သွေးစာလုံး ကျိန်စာ'
+  );
+
+  const fallbackFromEnglish = extractLocalFallbackTitles({
+    rawTitle: 'Amazing_Action_Movie_2026.mp4',
+    scriptText: 'A young detective discovers a hidden secret inside an abandoned mansion.',
+    cues: [{ text: 'He opened the locked door and saw a shadow.' }]
+  });
+  assert.equal(fallbackFromEnglish.length, 5);
+  for (const title of fallbackFromEnglish) {
+    assert.ok(/[\u1000-\u109F]{3,}/.test(title), `Expected Burmese title, got: ${title}`);
+    assert.ok(!/[A-Za-z]/.test(title), `Unexpected English letters in title: ${title}`);
+  }
+
+  const normalized = normalizeDirectorAnalysisResult({
+    raw: {
+      suggested_titles: [
+        'The Cursed House',
+        'ကျောကုန်းပေါ်က သွေးစာလုံး (Blood Script)',
+        '《怨尸》',
+        'နောက်ဆုံးတံခါးနောက်က လျှို့ဝှက်ချက်',
+        'Dark Twist Ending'
+      ],
+      selected_title: 'The Cursed House'
+    },
+    rawTitle: 'horror_clip_01.mp4',
+    partNumber: 1,
+    aspectRatio: '9:16'
+  });
+  assert.equal(normalized.suggested_titles.length, 5);
+  assert.equal(normalized.suggested_titles[0], 'ကျောကုန်းပေါ်က သွေးစာလုံး');
+  assert.equal(normalized.selected_title, 'ကျောကုန်းပေါ်က သွေးစာလုံး');
+  for (const title of normalized.suggested_titles) {
+    assert.ok(/[\u1000-\u109F]{3,}/.test(title), `Expected Burmese title, got: ${title}`);
+    assert.ok(!/[A-Za-z\u4E00-\u9FFF]/.test(title), `Unexpected foreign chars in title: ${title}`);
+  }
+});
+

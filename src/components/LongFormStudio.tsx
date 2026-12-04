@@ -25,6 +25,7 @@ import { formatBytesReadable, stripSrtTimestampsToText } from '../utils/r2Direct
 import { uploadVideoDirect, uploadSrtToR2Direct } from '../utils/r2ClientUpload';
 import { downloadVerifiedMp4File } from '../utils/mp4Download';
 import { playUiSound } from '../utils/soundEffects';
+import { PostRecapThumbnailCoverPanel } from './PostRecapThumbnailCoverPanel';
 
 type LongFormOutputMode =
   | 'shorts'
@@ -98,6 +99,7 @@ export const LongFormStudio: React.FC<{ uiLang: 'my' | 'en' }> = ({ uiLang }) =>
   const [selectedMovieInfo, setSelectedMovieInfo] = useState<{ name: string; sizeBytes: number } | null>(null);
   const [uploadStatusText, setUploadStatusText] = useState<string>('');
   const [outputVideoUrl, setOutputVideoUrl] = useState<string>('');
+  const [preThumbVideoUrl, setPreThumbVideoUrl] = useState<string>('');
   const [isRunning, setIsRunning] = useState(false);
   const [currentStepIdx, setCurrentStepIdx] = useState<number>(-1);
   const [generatedScript, setGeneratedScript] = useState<string>('');
@@ -546,6 +548,36 @@ export const LongFormStudio: React.FC<{ uiLang: 'my' | 'en' }> = ({ uiLang }) =>
                 {generatedScript}
               </p>
             </div>
+          )}
+
+          {(generatedScript || outputVideoUrl) && (
+            <PostRecapThumbnailCoverPanel
+              uiLang={uiLang}
+              variant="inline"
+              baseVideoUrl={preThumbVideoUrl || outputVideoUrl || null}
+              videoAspectRatio={
+                (OUTPUT_MODES.find((m) => m.id === outputMode) || OUTPUT_MODES[3]).aspect
+              }
+              scriptText={generatedScript}
+              cues={generatedCues}
+              initialTitle={movieTitle}
+              initialPartNumber={1}
+              targetLanguage="my"
+              isFreeMode={false}
+              modeTag="longform_recap"
+              onMergedVideoReady={(mergedUrl) => {
+                if (!preThumbVideoUrl && outputVideoUrl) {
+                  setPreThumbVideoUrl(outputVideoUrl);
+                }
+                setOutputVideoUrl(mergedUrl);
+              }}
+              onRevertToBaseVideo={() => {
+                if (preThumbVideoUrl) {
+                  setOutputVideoUrl(preThumbVideoUrl);
+                  setPreThumbVideoUrl('');
+                }
+              }}
+            />
           )}
         </div>
       </div>

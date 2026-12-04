@@ -41,6 +41,10 @@ import {
   computeVisualClipSyncPlan,
   buildAtempoFilterChain,
   estimateSpeechDurationSec,
+  isOriginalTargetLength,
+  buildOriginalFullDurationPlan,
+  buildOriginalClipTimingFilter,
+  buildOriginalContiguousSceneMatches,
   buildAudioMixFilterGraph,
   buildSubtitleTimeline,
   buildSubtitleAssText,
@@ -1504,7 +1508,10 @@ export async function generateOriginalRecap(
     );
     warnings.push(...validatedScript.warnings);
 
-    // If AI over-generated beyond Target Length budget, run one focused AI Condense Revision
+    const isOriginalMode = isOriginalTargetLength(input.targetLength);
+
+    // If AI over-generated beyond Target Length budget, run one focused AI Condense Revision.
+    // In Original mode, if AI under-generated (<80% of full original video duration), run one focused Expansion Revision.
     const initialEstSec = validatedScript.sentences.reduce(
       (sum, s) => sum + estimateSpeechDurationSec(s.text, input.targetLanguage),
       0
@@ -1538,6 +1545,37 @@ Rewrite a tighter, punchier chronological recap covering the full beginning-to-e
         }
       } catch {
         // Fall through to deterministic budget guard below
+      }
+    } else if (
+      isOriginalMode &&
+      input.minSentences === undefined &&
+      (validatedScript.sentences.length < Math.floor(bounds.minSentences * 0.88) ||
+        initialEstSec < bounds.targetDurationSec * 0.8)
+    ) {
+      try {
+        const expandPrompt = `${stage4Prompt}
+
+CRITICAL ORIGINAL FULL-DURATION EXPANSION REVISION:
+Your previous draft only had ${validatedScript.sentences.length} sentences (~${Math.round(initialEstSec)}s), which is TOO SHORT for Original full-length mode (${probe.durationSec.toFixed(1)}s).
+Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFixed(1)}s video from 0.0s to the final second in strictly ${bounds.minSentences} to ${bounds.maxSentences} natural spoken sentences (~${Math.round(bounds.targetDurationSec)}s total spoken duration).`;
+        const expandedRaw = await generateJsonText(expandPrompt, aiTimeoutMs);
+        const expandedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(expandedRaw);
+        if (
+          Array.isArray(expandedParsed?.sentences) &&
+          expandedParsed.sentences.length > validatedScript.sentences.length
+        ) {
+          const expandedVal = validateGeneratedSentences(
+            expandedParsed,
+            probe.durationSec,
+            input.targetLanguage
+          );
+          if (expandedVal.sentences.length > validatedScript.sentences.length) {
+            validatedScript = expandedVal;
+            warnings.push(...expandedVal.warnings);
+          }
+        }
+      } catch {
+        // Keep initial validated sentences if expansion pass fails
       }
     }
 
@@ -1618,157 +1656,165 @@ Rewrite a tighter, punchier chronological recap covering the full beginning-to-e
     const matchBySentenceIndex = new Map<number, SceneMatchResult>();
     const stage6MatchErrors: string[] = [];
 
-    // Assign each sentence to the analysis window containing its refSec
-    const windowSentencesMap = new Map<number, GeneratedSentenceItem[]>();
-    for (const s of polishedSentences) {
-      let targetWin = windows.find((w) => s.refSec >= w.startSec && s.refSec <= w.endSec);
-      if (!targetWin) {
-        targetWin = windows[windows.length - 1];
+    if (isOriginalMode) {
+      // Original full-duration mode preserves 100% of sentences and covers [0, probe.durationSec] seamlessly
+      const origMatches = buildOriginalContiguousSceneMatches(polishedSentences, probe.durationSec);
+      for (const m of origMatches) {
+        matchBySentenceIndex.set(m.sentenceIndex, m);
       }
-      const list = windowSentencesMap.get(targetWin.agentNumber) || [];
-      list.push(s);
-      windowSentencesMap.set(targetWin.agentNumber, list);
-    }
-
-    for (let winIdx = 0; winIdx < windows.length; winIdx++) {
-      const w = windows[winIdx];
-      const windowClipPath = windowClipPaths[winIdx];
-      const batch = windowSentencesMap.get(w.agentNumber);
-      if (!batch || batch.length === 0) continue;
-
-      const shotCuts = await detectShotCuts(sourcePath, w);
-      const shotCutsAbsSec = shotCuts.map((c) => Number((w.startSec + c).toFixed(3)));
-      const usedInWindowRel: TimeRange[] = alreadyUsedAbsRanges
-        .filter((r) => r.endSec > w.startSec && r.startSec < w.endSec)
-        .map((r) => ({
-          startSec: Math.max(0, Number((r.startSec - w.startSec).toFixed(3))),
-          endSec: Math.min(w.clipDurationSec, Number((r.endSec - w.startSec).toFixed(3)))
-        }));
-
-      const requiredDurMap = new Map<number, number>();
-      const sentencesToMatch = batch.map((s) => {
-        const reqDur = estimateSpeechDurationSec(s.text, input.targetLanguage);
-        requiredDurMap.set(s.index, reqDur);
-        return {
-          index: s.index,
-          sentenceText: s.text,
-          requiredDurationSec: reqDur,
-          refSec: Number(Math.max(0, Math.min(w.clipDurationSec, s.refSec - w.startSec)).toFixed(2)),
-          visualHint: s.visualHint
-        };
-      });
-
-      const stage6Prompt = buildStage6SceneMatchPrompt({
-        category: input.category,
-        customCategory: input.customCategory,
-        clipDurationSec: w.clipDurationSec,
-        shotCutBoundaries: shotCuts,
-        alreadyUsedRanges: usedInWindowRel,
-        sentencesToMatch
-      });
-
-      let aiMatches: Array<{
-        sentenceIndex: number;
-        relStartSec: number;
-        relEndSec: number;
-        reason?: string;
-      }> = [];
-
-      const invokeStage6 = (p: string) =>
-        windowClipPath && fs.existsSync(windowClipPath)
-          ? generateJsonWithVideo(p, windowClipPath, aiTimeoutMs)
-          : generateJsonText(p, aiTimeoutMs);
-
-      try {
-        const parsedMatches = await callJsonWithRetry<{ matches: Array<Record<string, unknown>> }>({
-          label: `Stage 6 Scene Match (Window #${w.agentNumber})`,
-          initialPrompt: stage6Prompt,
-          invoke: invokeStage6,
-          validate: (parsed) => {
-            if (!Array.isArray(parsed?.matches)) {
-              throw new Error('Scene Match agent returned missing matches array.');
-            }
-            return parsed;
-          },
-          warnings
-        });
-        aiMatches = parsedMatches.matches
-          .map((item) => normalizeAiSceneMatchCandidate(item, w.startSec, w.clipDurationSec))
-          .filter((item): item is NonNullable<typeof item> => item !== null);
-      } catch (matchErr) {
-        const errMsg = matchErr instanceof Error ? matchErr.message : String(matchErr);
-        stage6MatchErrors.push(`Window #${w.agentNumber}: ${errMsg}`);
-        warnings.push(
-          `Scene Match AI fallback triggered for window #${w.agentNumber} (${errMsg}); using deterministic non-overlapping shot alignment.`
-        );
+    } else {
+      // Assign each sentence to the analysis window containing its refSec
+      const windowSentencesMap = new Map<number, GeneratedSentenceItem[]>();
+      for (const s of polishedSentences) {
+        let targetWin = windows.find((w) => s.refSec >= w.startSec && s.refSec <= w.endSec);
+        if (!targetWin) {
+          targetWin = windows[windows.length - 1];
+        }
+        const list = windowSentencesMap.get(targetWin.agentNumber) || [];
+        list.push(s);
+        windowSentencesMap.set(targetWin.agentNumber, list);
       }
 
-      const batchUsedAbsRanges: TimeRange[] = [];
-      for (const s of batch) {
-        const reqDur = requiredDurMap.get(s.index) || 4.5;
-        const candidate = aiMatches.find((m) => Number(m?.sentenceIndex) === s.index);
+      for (let winIdx = 0; winIdx < windows.length; winIdx++) {
+        const w = windows[winIdx];
+        const windowClipPath = windowClipPaths[winIdx];
+        const batch = windowSentencesMap.get(w.agentNumber);
+        if (!batch || batch.length === 0) continue;
 
-        if (candidate) {
-          const validation = validateSceneMatchCandidate({
-            sentenceIndex: s.index,
-            relStartSec: Number(candidate.relStartSec),
-            relEndSec: Number(candidate.relEndSec),
-            reason: candidate.reason,
+        const shotCuts = await detectShotCuts(sourcePath, w);
+        const shotCutsAbsSec = shotCuts.map((c) => Number((w.startSec + c).toFixed(3)));
+        const usedInWindowRel: TimeRange[] = alreadyUsedAbsRanges
+          .filter((r) => r.endSec > w.startSec && r.startSec < w.endSec)
+          .map((r) => ({
+            startSec: Math.max(0, Number((r.startSec - w.startSec).toFixed(3))),
+            endSec: Math.min(w.clipDurationSec, Number((r.endSec - w.startSec).toFixed(3)))
+          }));
+
+        const requiredDurMap = new Map<number, number>();
+        const sentencesToMatch = batch.map((s) => {
+          const reqDur = estimateSpeechDurationSec(s.text, input.targetLanguage);
+          requiredDurMap.set(s.index, reqDur);
+          return {
+            index: s.index,
+            sentenceText: s.text,
             requiredDurationSec: reqDur,
-            windowStartSec: w.startSec,
-            clipDurationSec: w.clipDurationSec,
-            alreadyUsedAbsRanges,
-            batchUsedAbsRanges,
-            lowImportanceAbsRanges
+            refSec: Number(Math.max(0, Math.min(w.clipDurationSec, s.refSec - w.startSec)).toFixed(2)),
+            visualHint: s.visualHint
+          };
+        });
+
+        const stage6Prompt = buildStage6SceneMatchPrompt({
+          category: input.category,
+          customCategory: input.customCategory,
+          clipDurationSec: w.clipDurationSec,
+          shotCutBoundaries: shotCuts,
+          alreadyUsedRanges: usedInWindowRel,
+          sentencesToMatch
+        });
+
+        let aiMatches: Array<{
+          sentenceIndex: number;
+          relStartSec: number;
+          relEndSec: number;
+          reason?: string;
+        }> = [];
+
+        const invokeStage6 = (p: string) =>
+          windowClipPath && fs.existsSync(windowClipPath)
+            ? generateJsonWithVideo(p, windowClipPath, aiTimeoutMs)
+            : generateJsonText(p, aiTimeoutMs);
+
+        try {
+          const parsedMatches = await callJsonWithRetry<{ matches: Array<Record<string, unknown>> }>({
+            label: `Stage 6 Scene Match (Window #${w.agentNumber})`,
+            initialPrompt: stage6Prompt,
+            invoke: invokeStage6,
+            validate: (parsed) => {
+              if (!Array.isArray(parsed?.matches)) {
+                throw new Error('Scene Match agent returned missing matches array.');
+              }
+              return parsed;
+            },
+            warnings
           });
-          if (validation.valid) {
-            if (validation.durationWarning) {
-              warnings.push(validation.durationWarning);
-            }
-            batchUsedAbsRanges.push({
-              startSec: validation.match.absStartSec,
-              endSec: validation.match.absEndSec
-            });
-            alreadyUsedAbsRanges.push({
-              startSec: validation.match.absStartSec,
-              endSec: validation.match.absEndSec
-            });
-            matchBySentenceIndex.set(s.index, validation.match);
-            continue;
-          }
+          aiMatches = parsedMatches.matches
+            .map((item) => normalizeAiSceneMatchCandidate(item, w.startSec, w.clipDurationSec))
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+        } catch (matchErr) {
+          const errMsg = matchErr instanceof Error ? matchErr.message : String(matchErr);
+          stage6MatchErrors.push(`Window #${w.agentNumber}: ${errMsg}`);
           warnings.push(
-            `Sentence #${s.index} AI visual match rejected (${validation.reason}); auto-aligning to nearest non-overlapping shot.`
-          );
-        } else {
-          warnings.push(
-            `Sentence #${s.index}: no AI visual match returned; auto-aligning to nearest non-overlapping shot near ${s.refSec.toFixed(1)}s.`
+            `Scene Match AI fallback triggered for window #${w.agentNumber} (${errMsg}); using deterministic non-overlapping shot alignment.`
           );
         }
 
-        // Smart deterministic non-overlapping fallback anchored near refSec & shot-cut boundaries
-        const fallbackMatch = findNonOverlappingFallbackVisualRange({
-          sentenceIndex: s.index,
-          refSec: s.refSec,
-          requiredDurationSec: reqDur,
-          sourceDurationSec: probe.durationSec,
-          windowStartSec: w.startSec,
-          clipDurationSec: w.clipDurationSec,
-          shotCutsAbsSec,
-          alreadyUsedAbsRanges,
-          lowImportanceAbsRanges
-        });
-        if (fallbackMatch) {
-          batchUsedAbsRanges.push({
-            startSec: fallbackMatch.absStartSec,
-            endSec: fallbackMatch.absEndSec
+        const batchUsedAbsRanges: TimeRange[] = [];
+        for (const s of batch) {
+          const reqDur = requiredDurMap.get(s.index) || 4.5;
+          const candidate = aiMatches.find((m) => Number(m?.sentenceIndex) === s.index);
+
+          if (candidate) {
+            const validation = validateSceneMatchCandidate({
+              sentenceIndex: s.index,
+              relStartSec: Number(candidate.relStartSec),
+              relEndSec: Number(candidate.relEndSec),
+              reason: candidate.reason,
+              requiredDurationSec: reqDur,
+              windowStartSec: w.startSec,
+              clipDurationSec: w.clipDurationSec,
+              alreadyUsedAbsRanges,
+              batchUsedAbsRanges,
+              lowImportanceAbsRanges
+            });
+            if (validation.valid) {
+              if (validation.durationWarning) {
+                warnings.push(validation.durationWarning);
+              }
+              batchUsedAbsRanges.push({
+                startSec: validation.match.absStartSec,
+                endSec: validation.match.absEndSec
+              });
+              alreadyUsedAbsRanges.push({
+                startSec: validation.match.absStartSec,
+                endSec: validation.match.absEndSec
+              });
+              matchBySentenceIndex.set(s.index, validation.match);
+              continue;
+            }
+            warnings.push(
+              `Sentence #${s.index} AI visual match rejected (${validation.reason}); auto-aligning to nearest non-overlapping shot.`
+            );
+          } else {
+            warnings.push(
+              `Sentence #${s.index}: no AI visual match returned; auto-aligning to nearest non-overlapping shot near ${s.refSec.toFixed(1)}s.`
+            );
+          }
+
+          // Smart deterministic non-overlapping fallback anchored near refSec & shot-cut boundaries
+          const fallbackMatch = findNonOverlappingFallbackVisualRange({
+            sentenceIndex: s.index,
+            refSec: s.refSec,
+            requiredDurationSec: reqDur,
+            sourceDurationSec: probe.durationSec,
+            windowStartSec: w.startSec,
+            clipDurationSec: w.clipDurationSec,
+            shotCutsAbsSec,
+            alreadyUsedAbsRanges,
+            lowImportanceAbsRanges
           });
-          alreadyUsedAbsRanges.push({
-            startSec: fallbackMatch.absStartSec,
-            endSec: fallbackMatch.absEndSec
-          });
-          matchBySentenceIndex.set(s.index, fallbackMatch);
-        } else {
-          matchBySentenceIndex.set(s.index, createSceneMatchFallback(s.index));
+          if (fallbackMatch) {
+            batchUsedAbsRanges.push({
+              startSec: fallbackMatch.absStartSec,
+              endSec: fallbackMatch.absEndSec
+            });
+            alreadyUsedAbsRanges.push({
+              startSec: fallbackMatch.absStartSec,
+              endSec: fallbackMatch.absEndSec
+            });
+            matchBySentenceIndex.set(s.index, fallbackMatch);
+          } else {
+            matchBySentenceIndex.set(s.index, createSceneMatchFallback(s.index));
+          }
         }
       }
     }
@@ -1794,7 +1840,9 @@ Rewrite a tighter, punchier chronological recap covering the full beginning-to-e
     updateStage(
       7,
       'completed',
-      `Matched ${validMatchedPairs.length}/${polishedSentences.length} sentences to non-repeating video intervals.`
+      isOriginalMode
+        ? `Locked ${validMatchedPairs.length}/${polishedSentences.length} sentences across full original ${probe.durationSec.toFixed(1)}s timeline.`
+        : `Matched ${validMatchedPairs.length}/${polishedSentences.length} sentences to non-repeating video intervals.`
     );
 
     // ------------------------------------------------------------------------
@@ -1847,71 +1895,132 @@ Rewrite a tighter, punchier chronological recap covering the full beginning-to-e
     const renderPairs: Array<{ match: SceneMatchItem; voiceItem: VoiceoverTimelineItem }> = [];
     let runningTimelineSec = 0;
 
-    const rawTotalVoiceSec = rawVoiceClips.reduce((sum, c) => sum + c.rawDurationSec, 0);
-    const targetPaceFactor = computeTargetDurationPaceFactor(
-      rawTotalVoiceSec,
-      bounds.targetDurationSec
-    );
-    if (targetPaceFactor > 1.02) {
-      warnings.push(
-        `Applied smooth ${targetPaceFactor.toFixed(2)}x voiceover pace to align ${rawTotalVoiceSec.toFixed(1)}s narration with Target Length (${Math.round(bounds.targetDurationSec)}s).`
-      );
-    }
-
-    for (const clip of rawVoiceClips) {
-      const visualDur = Number(
-        Math.max(0.2, clip.match.absEndSec - clip.match.absStartSec).toFixed(3)
-      );
-      const tempoPlan = computeVoiceoverTempoMatch(clip.rawDurationSec, visualDur);
-      if (tempoPlan.warning) {
-        warnings.push(`Sentence #${clip.sentence.index}: ${tempoPlan.warning}`);
+    if (isOriginalMode) {
+      const origPlan = buildOriginalFullDurationPlan({
+        sentences: rawVoiceClips.map((c) => c.sentence),
+        rawVoiceDurationsSec: rawVoiceClips.map((c) => c.rawDurationSec),
+        sourceDurationSec: probe.durationSec
+      });
+      if (origPlan.uniformTempoRatio > 1.02) {
+        warnings.push(
+          `Applied smooth ${origPlan.uniformTempoRatio.toFixed(2)}x voiceover pace to align ${origPlan.totalRawVoiceSec.toFixed(1)}s narration with exact Original duration (${probe.durationSec.toFixed(1)}s).`
+        );
       }
 
-      const combinedTempo = Number(
-        Math.max(0.95, Math.min(1.25, tempoPlan.tempoRatio * targetPaceFactor)).toFixed(4)
-      );
-      const needsCombinedTempo = Math.abs(combinedTempo - 1.0) >= 0.025;
+      const updatedMatches: SceneMatchItem[] = [];
+      for (let i = 0; i < rawVoiceClips.length; i++) {
+        const clip = rawVoiceClips[i];
+        const slot = origPlan.slots[i];
+        const timingFilter = buildOriginalClipTimingFilter(slot);
 
-      let finalWavPath = clip.rawWavPath;
-      let actualVoiceDur = clip.rawDurationSec;
-
-      if (needsCombinedTempo) {
-        const adjPath = path.join(
-          ORIGINAL_RECAP_WORK_DIR,
-          `${jobId}_vo_tempo_${clip.sentence.index}.wav`
-        );
-        const adjusted = await applyTempoToAudio(
-          clip.rawWavPath,
-          adjPath,
-          buildAtempoFilterChain(combinedTempo)
-        );
-        finalWavPath = adjusted.wavPath;
-        actualVoiceDur = adjusted.durationSec;
-        if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
-          tempFilesToCleanup.push(finalWavPath);
+        let finalWavPath = clip.rawWavPath;
+        if (timingFilter) {
+          const adjPath = path.join(
+            ORIGINAL_RECAP_WORK_DIR,
+            `${jobId}_vo_orig_${clip.sentence.index}.wav`
+          );
+          const adjusted = await applyTempoToAudio(clip.rawWavPath, adjPath, timingFilter);
+          finalWavPath = adjusted.wavPath;
+          if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+            tempFilesToCleanup.push(finalWavPath);
+          }
         }
+
+        const updatedMatch: SceneMatchItem = {
+          ...clip.match,
+          relStartSec: slot.visualStartSec,
+          relEndSec: slot.visualEndSec,
+          absStartSec: slot.visualStartSec,
+          absEndSec: slot.visualEndSec,
+          needsFallback: false
+        };
+        updatedMatches.push(updatedMatch);
+
+        const item: VoiceoverTimelineItem = {
+          sentenceIndex: clip.sentence.index,
+          text: clip.sentence.text,
+          voiceStartSec: slot.voiceStartSec,
+          voiceEndSec: slot.voiceEndSec,
+          voiceDurationSec: slot.slotDurationSec,
+          visualStartSec: slot.visualStartSec,
+          visualEndSec: slot.visualEndSec,
+          visualDurationSec: slot.slotDurationSec,
+          tempoRatio: slot.tempoRatio,
+          rawVoiceDurationSec: slot.rawVoiceDurationSec
+        };
+
+        finalClipPaths.push(finalWavPath);
+        voiceoverTimeline.push(item);
+        renderPairs.push({ match: updatedMatch, voiceItem: item });
+      }
+      result.sceneMatches = updatedMatches;
+    } else {
+      const rawTotalVoiceSec = rawVoiceClips.reduce((sum, c) => sum + c.rawDurationSec, 0);
+      const targetPaceFactor = computeTargetDurationPaceFactor(
+        rawTotalVoiceSec,
+        bounds.targetDurationSec
+      );
+      if (targetPaceFactor > 1.02) {
+        warnings.push(
+          `Applied smooth ${targetPaceFactor.toFixed(2)}x voiceover pace to align ${rawTotalVoiceSec.toFixed(1)}s narration with Target Length (${Math.round(bounds.targetDurationSec)}s).`
+        );
       }
 
-      const voiceStartSec = Number(runningTimelineSec.toFixed(3));
-      const voiceEndSec = Number((runningTimelineSec + actualVoiceDur).toFixed(3));
-      runningTimelineSec = voiceEndSec;
+      for (const clip of rawVoiceClips) {
+        const visualDur = Number(
+          Math.max(0.2, clip.match.absEndSec - clip.match.absStartSec).toFixed(3)
+        );
+        const tempoPlan = computeVoiceoverTempoMatch(clip.rawDurationSec, visualDur);
+        if (tempoPlan.warning) {
+          warnings.push(`Sentence #${clip.sentence.index}: ${tempoPlan.warning}`);
+        }
 
-      const item: VoiceoverTimelineItem = {
-        sentenceIndex: clip.sentence.index,
-        text: clip.sentence.text,
-        voiceStartSec,
-        voiceEndSec,
-        voiceDurationSec: Number(actualVoiceDur.toFixed(3)),
-        visualStartSec: clip.match.absStartSec,
-        visualEndSec: clip.match.absEndSec,
-        visualDurationSec: visualDur,
-        tempoRatio: needsCombinedTempo ? combinedTempo : 1.0,
-        rawVoiceDurationSec: Number(clip.rawDurationSec.toFixed(3))
-      };
+        const combinedTempo = Number(
+          Math.max(0.95, Math.min(1.25, tempoPlan.tempoRatio * targetPaceFactor)).toFixed(4)
+        );
+        const needsCombinedTempo = Math.abs(combinedTempo - 1.0) >= 0.025;
 
-      finalClipPaths.push(finalWavPath);
-      voiceoverTimeline.push(item);
-      renderPairs.push({ match: clip.match, voiceItem: item });
+        let finalWavPath = clip.rawWavPath;
+        let actualVoiceDur = clip.rawDurationSec;
+
+        if (needsCombinedTempo) {
+          const adjPath = path.join(
+            ORIGINAL_RECAP_WORK_DIR,
+            `${jobId}_vo_tempo_${clip.sentence.index}.wav`
+          );
+          const adjusted = await applyTempoToAudio(
+            clip.rawWavPath,
+            adjPath,
+            buildAtempoFilterChain(combinedTempo)
+          );
+          finalWavPath = adjusted.wavPath;
+          actualVoiceDur = adjusted.durationSec;
+          if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+            tempFilesToCleanup.push(finalWavPath);
+          }
+        }
+
+        const voiceStartSec = Number(runningTimelineSec.toFixed(3));
+        const voiceEndSec = Number((runningTimelineSec + actualVoiceDur).toFixed(3));
+        runningTimelineSec = voiceEndSec;
+
+        const item: VoiceoverTimelineItem = {
+          sentenceIndex: clip.sentence.index,
+          text: clip.sentence.text,
+          voiceStartSec,
+          voiceEndSec,
+          voiceDurationSec: Number(actualVoiceDur.toFixed(3)),
+          visualStartSec: clip.match.absStartSec,
+          visualEndSec: clip.match.absEndSec,
+          visualDurationSec: visualDur,
+          tempoRatio: needsCombinedTempo ? combinedTempo : 1.0,
+          rawVoiceDurationSec: Number(clip.rawDurationSec.toFixed(3))
+        };
+
+        finalClipPaths.push(finalWavPath);
+        voiceoverTimeline.push(item);
+        renderPairs.push({ match: clip.match, voiceItem: item });
+      }
     }
 
     const masterVoicePath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_master_voice.wav`);
@@ -2044,7 +2153,9 @@ Rewrite a tighter, punchier chronological recap covering the full beginning-to-e
             textColor: input.editSettings?.subtitleTextColor,
             watermarkText: input.editSettings?.watermarkText,
             timedTexts: input.editSettings?.timedTexts,
-            totalDurationSec: assembled.durationSec,
+            totalDurationSec: isOriginalMode
+              ? Math.max(assembled.durationSec, probe.durationSec)
+              : assembled.durationSec,
             measureBoxes: measureOriginalRecapCueBoxesWithPango
           }
         );

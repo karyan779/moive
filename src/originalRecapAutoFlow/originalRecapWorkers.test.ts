@@ -37,6 +37,11 @@ import {
   buildStage2MasterArchitectPrompt,
   buildStage4LeadScriptwriterPrompt,
   buildStage5SentenceEditorPrompt,
+  isOriginalTargetLength,
+  buildOriginalFullDurationPlan,
+  buildOriginalClipTimingFilter,
+  buildOriginalContiguousSceneMatches,
+  buildAudioMixFilterGraph,
   countVisualSubtitleChars,
   computeMaxVisualCharsForFrame,
   enforceNonOverlappingSubtitleTimeline,
@@ -45,7 +50,11 @@ import {
   buildSubtitleAssText,
   buildOriginalRecapVideoEditFilters
 } from './promptsAndRules';
-import { ORIGINAL_RECAP_WORK_DIR } from './originalRecapService';
+import {
+  ORIGINAL_RECAP_WORK_DIR,
+  generateOriginalRecap,
+  createDefaultOriginalRecapAdapters
+} from './originalRecapService';
 
 test('resolveWorkerConfig enforces defaults, Edge cap (<=30), autoRenderWorkers, and lower device/provider limits', () => {
   assert.deepEqual(DEFAULT_WORKER_CONFIG, {
@@ -2088,6 +2097,381 @@ test('Series Continuity (Part 1 -> Part 2 -> Part 3) preserves exact Burmese spe
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Original (မူရင်းအတိုင်း) full-duration helpers lock 45s source -> exact 45s timeline even when TTS totals 35s or 52s', () => {
+  assert.equal(isOriginalTargetLength('Original'), true);
+  assert.equal(isOriginalTargetLength('original'), true);
+  assert.equal(isOriginalTargetLength('Short'), false);
+  assert.equal(isOriginalTargetLength('Medium'), false);
+  assert.equal(isOriginalTargetLength('Long'), false);
+
+  // Stale client targetDurationSec (e.g. 30 or 150) MUST be ignored when targetLength === 'Original'
+  const origBounds = resolveSentenceBounds({
+    targetLength: 'Original',
+    targetDurationSec: 30,
+    sourceDurationSec: 45
+  });
+  assert.equal(origBounds.targetDurationSec, 45);
+  assert.ok(origBounds.minSentences >= 9, `Expected >= 9 minSentences for 45s Original, got ${origBounds.minSentences}`);
+
+  const stage4OrigPrompt = buildStage4LeadScriptwriterPrompt({
+    category: 'Movie / Series',
+    narrationTone: 'Natural',
+    scriptStyle: 'Storytelling',
+    targetLength: 'Original',
+    minSentences: origBounds.minSentences,
+    maxSentences: origBounds.maxSentences,
+    targetDurationSec: origBounds.targetDurationSec,
+    targetLanguage: 'Burmese',
+    sourceDurationSec: 45,
+    masterSummary: 'Full 45s story',
+    chronologicalVisualBeats: '0s-45s visual beats'
+  });
+  assert.ok(stage4OrigPrompt.includes('ORIGINAL FULL-DURATION MODE'));
+
+  // Case A: 45.0s video with 10 sentences totaling only 35.0s raw TTS (the exact 0:45 -> 0:35 user bug!)
+  const tenSentences = Array.from({ length: 10 }, (_, idx) => ({
+    index: idx + 1,
+    text: `စာကြောင်းအမှတ် ${idx + 1} ဖြစ်ပါတယ်။`,
+    refSec: Number(((idx + 0.5) * 4.5).toFixed(2)),
+    visualHint: `Scene ${idx + 1}`
+  }));
+  const shortVoiceDurs = Array(10).fill(3.5); // 35.0s total speech on a 45.0s video
+
+  const planShort = buildOriginalFullDurationPlan({
+    sentences: tenSentences,
+    rawVoiceDurationsSec: shortVoiceDurs,
+    sourceDurationSec: 45.0
+  });
+  assert.equal(planShort.totalRawVoiceSec, 35.0);
+  assert.equal(planShort.uniformTempoRatio, 1.0, 'Must NOT slow-down/stretch voice speed');
+  assert.equal(planShort.totalSlotDurationSec, 45.0, 'Total timeline MUST equal exact 45.0s');
+  assert.equal(planShort.slots.length, 10);
+  assert.equal(planShort.slots[0].visualStartSec, 0);
+  assert.equal(planShort.slots[9].visualEndSec, 45.0);
+  for (let i = 0; i < planShort.slots.length; i++) {
+    const slot = planShort.slots[i];
+    assert.equal(slot.tempoRatio, 1.0);
+    assert.ok(slot.voiceStartSec >= slot.visualStartSec, 'Spoken start inside slot');
+    assert.ok(slot.voiceEndSec <= slot.visualEndSec, 'Spoken end inside slot');
+    assert.ok(Math.abs(slot.spokenDurationSec - 3.5) <= 0.01, 'Voice stays at natural 3.5s');
+    const filterStr = buildOriginalClipTimingFilter(slot);
+    assert.ok(filterStr && filterStr.includes('apad=whole_dur='), `Expected apad filter, got ${filterStr}`);
+    if (i > 0) {
+      assert.equal(slot.visualStartSec, planShort.slots[i - 1].visualEndSec, 'Contiguous visual slots');
+      assert.ok(slot.voiceStartSec >= planShort.slots[i - 1].voiceEndSec, 'Zero subtitle overlap');
+    }
+  }
+
+  // Case B: 45.0s video with 52.0s raw TTS -> gently paces into exact 45.0s
+  const longVoiceDurs = Array(10).fill(5.2);
+  const planLong = buildOriginalFullDurationPlan({
+    sentences: tenSentences,
+    rawVoiceDurationsSec: longVoiceDurs,
+    sourceDurationSec: 45.0
+  });
+  assert.equal(planLong.totalSlotDurationSec, 45.0);
+  assert.ok(planLong.uniformTempoRatio > 1.1 && planLong.uniformTempoRatio <= 1.2);
+  assert.equal(planLong.slots[0].visualStartSec, 0);
+  assert.equal(planLong.slots[9].visualEndSec, 45.0);
+  const longFilter = buildOriginalClipTimingFilter(planLong.slots[0]);
+  assert.ok(longFilter && longFilter.includes('atempo='), `Expected atempo filter, got ${longFilter}`);
+
+  // Contiguous matches cover [0, 45.0] with zero dropped sentences
+  const contiguous = buildOriginalContiguousSceneMatches(tenSentences, 45.0);
+  assert.equal(contiguous.length, 10);
+  assert.equal(contiguous[0].absStartSec, 0);
+  assert.equal(contiguous[9].absEndSec, 45.0);
+  assert.ok(contiguous.every((m) => m.needsFallback === false));
+});
+
+test('Original (မူရင်းအတိုင်း) preserves exact 45s full video duration in BOTH Sequential and Worker pipelines even with 35s TTS', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orig-full-dur-test-'));
+  const fakeVideo = path.join(tmpDir, 'source45s.mp4');
+  fs.writeFileSync(fakeVideo, 'fake45s');
+
+  const tenSentencesPayload = JSON.stringify({
+    sentences: Array.from({ length: 10 }, (_, idx) => ({
+      index: idx + 1,
+      text: `မူရင်းဗီဒီယို အခန်း ${idx + 1} မှာ ဇာတ်ကောင်က ရှေ့ဆက်လှုပ်ရှားနေပါတယ်။`,
+      refSec: Number(((idx + 0.5) * 4.5).toFixed(2)),
+      visualHint: `Shot ${idx + 1}`
+    }))
+  });
+
+  const makeMockAi = () => async (prompt: string) => {
+    if (prompt.includes('Scene Observer')) {
+      return JSON.stringify({
+        windowSummary: 'Full 45s sequence.',
+        beats: [
+          { relStartSec: 0, relEndSec: 15, visualAction: 'Opening action', importance: 'high' },
+          { relStartSec: 15, relEndSec: 30, visualAction: 'Middle action', importance: 'high' },
+          { relStartSec: 30, relEndSec: 45, visualAction: 'Ending action', importance: 'high' }
+        ]
+      });
+    }
+    if (prompt.includes('Master Story Architect')) {
+      return JSON.stringify({
+        title: '45s Original Recap',
+        masterSummary: 'Full 45 second visual progression.',
+        openingHook: 'Opening',
+        climax: 'Middle',
+        ending: 'Ending',
+        toneGuide: 'Natural'
+      });
+    }
+    if (prompt.includes('Lead Recap Scriptwriter')) {
+      return tenSentencesPayload;
+    }
+    if (prompt.includes('Original Recap Script Editor')) {
+      return JSON.stringify({ text: 'မူရင်းဗီဒီယို အခန်းတစ်ခုချင်းစီကို အတိအကျ ပြောပြနေပါတယ်။' });
+    }
+    return JSON.stringify({ matches: [] });
+  };
+
+  // Helper to simulate FFmpeg apad=whole_dur=X in mock applyTempoToAudio
+  const mockApplyTiming = async (_inWav: string, outWav: string, filter: string) => {
+    fs.writeFileSync(outWav, filter);
+    const wholeMatch = /whole_dur=([0-9.]+)/.exec(filter);
+    const dur = wholeMatch ? Number(wholeMatch[1]) : 3.5;
+    return { wavPath: outWav, durationSec: dur };
+  };
+
+  try {
+    // 1. Sequential pipeline (generateOriginalRecap)
+    let seqRenderedMatchedItems: Array<{ match: { absStartSec: number; absEndSec: number }; voiceItem: { voiceDurationSec: number; voiceStartSec: number; voiceEndSec: number } }> = [];
+    const seqRes = await generateOriginalRecap(
+      {
+        videoInput: fakeVideo,
+        category: 'Movie / Series',
+        targetLanguage: 'Burmese',
+        scriptStyle: 'Storytelling',
+        narrationTone: 'Natural',
+        targetLength: 'Original',
+        targetDurationSec: 30, // stale smaller value MUST be ignored in Original mode
+        voiceId: 'my-MM-NilarNeural'
+      },
+      {
+        adapters: {
+          probeVideo: async () => ({
+            durationSec: 45.0,
+            width: 720,
+            height: 1280,
+            fps: 24,
+            hasAudio: true
+          }),
+          extractVideoWindow: async (_src, _w, outPath) => {
+            fs.writeFileSync(outPath, 'win');
+            return outPath;
+          },
+          detectShotCuts: async () => [0, 15, 30, 45],
+          generateJsonWithVideo: makeMockAi(),
+          generateJsonText: makeMockAi(),
+          synthesizeSentenceVoiceover: async ({ destWavPath }) => {
+            fs.writeFileSync(destWavPath, 'raw3.5');
+            return { wavPath: destWavPath, durationSec: 3.5 }; // 10 * 3.5 = 35.0s raw TTS
+          },
+          applyTempoToAudio: mockApplyTiming,
+          assembleVoiceoverMaster: async (clips, outWav) => {
+            fs.writeFileSync(outWav, `master:${clips.length}`);
+            return { wavPath: outWav, durationSec: 45.0 };
+          },
+          renderFinalVideo: async ({ matchedItems, outputVideoPath }) => {
+            seqRenderedMatchedItems = matchedItems;
+            fs.writeFileSync(outputVideoPath, 'mp4');
+            return outputVideoPath;
+          }
+        }
+      }
+    );
+
+    assert.equal(seqRes.success, true, `Sequential Original failed: ${seqRes.error}`);
+    assert.equal(seqRes.voiceoverTimeline.length, 10, 'Zero sentences may be dropped in Original mode');
+    const seqTotalSlotSec = Number(
+      seqRes.voiceoverTimeline.reduce((s, item) => s + item.voiceDurationSec, 0).toFixed(3)
+    );
+    assert.equal(seqTotalSlotSec, 45.0, `Expected 45.0s sequential timeline, got ${seqTotalSlotSec}s`);
+    assert.equal(seqRenderedMatchedItems[0].match.absStartSec, 0);
+    assert.equal(seqRenderedMatchedItems[9].match.absEndSec, 45.0);
+    assert.equal(seqRes.subtitleTimeline.length, 10);
+
+    // 2. Worker pipeline (runOriginalRecapWorkers)
+    const renderedSegments: Array<{ visualStartSec: number; visualEndSec: number; voiceoverDurationSec: number }> = [];
+    const workerRes = await runOriginalRecapWorkers({
+      videoInput: fakeVideo,
+      category: 'Movie / Series',
+      targetLanguage: 'Burmese',
+      scriptStyle: 'Storytelling',
+      narrationTone: 'Natural',
+      targetLength: 'Original',
+      targetDurationSec: 30, // stale value MUST be ignored
+      voiceConfig: { voiceId: 'my-MM-NilarNeural' },
+      adapters: {
+        probeVideo: async () => ({
+          durationSec: 45.0,
+          width: 720,
+          height: 1280,
+          fps: 24,
+          hasAudio: true
+        }),
+        extractVideoWindow: async (_src, _w, outPath) => {
+          fs.writeFileSync(outPath, 'win');
+          return outPath;
+        },
+        detectShotCuts: async () => [0, 15, 30, 45],
+        generateJsonWithVideo: makeMockAi(),
+        generateJsonText: makeMockAi(),
+        synthesizeSentenceVoiceover: async ({ destWavPath }) => {
+          fs.writeFileSync(destWavPath, 'raw3.5');
+          return { wavPath: destWavPath, durationSec: 3.5 }; // 35.0s total raw TTS on 45.0s video
+        },
+        applyTempoToAudio: mockApplyTiming,
+        assembleVoiceoverMaster: async (clips, outWav) => {
+          fs.writeFileSync(outWav, `master:${clips.length}`);
+          return { wavPath: outWav, durationSec: 45.0 };
+        },
+        renderSegment: async ({ visualStartSec, visualEndSec, voiceoverDurationSec, destSegmentPath }) => {
+          renderedSegments.push({ visualStartSec, visualEndSec, voiceoverDurationSec });
+          fs.writeFileSync(destSegmentPath, 'seg');
+          return destSegmentPath;
+        },
+        concatRenderedSegments: async ({ outputVideoPath }) => {
+          fs.writeFileSync(outputVideoPath, 'mp4');
+          return outputVideoPath;
+        }
+      }
+    });
+
+    assert.equal(workerRes.success, true, `Worker Original failed: ${workerRes.errors.join('; ')}`);
+    assert.equal(workerRes.voiceoverTimeline.length, 10);
+    const workerTotalSlotSec = Number(
+      workerRes.voiceoverTimeline.reduce((s, item) => s + item.voiceDurationSec, 0).toFixed(3)
+    );
+    assert.equal(workerTotalSlotSec, 45.0, `Expected 45.0s worker timeline, got ${workerTotalSlotSec}s`);
+    assert.equal(renderedSegments.length, 10);
+    const workerVisualSum = Number(
+      renderedSegments.reduce((s, seg) => s + seg.voiceoverDurationSec, 0).toFixed(3)
+    );
+    assert.equal(workerVisualSum, 45.0);
+    assert.equal(renderedSegments[0].visualStartSec, 0);
+    assert.equal(renderedSegments[9].visualEndSec, 45.0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Real FFmpeg Original mode render preserves exact 4.50s video duration when raw TTS clips total 3.50s', async () => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orig-real-ffmpeg-'));
+  const sourceMp4 = path.join(tmpDir, 'source_4_5s.mp4');
+  const outMp4 = path.join(tmpDir, 'out_orig.mp4');
+
+  try {
+    // 1. Create a real 4.50s MP4 (10:1 miniature of 45.0s video) with audio
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24:duration=4.5',
+      '-f', 'lavfi', '-i', 'sine=frequency=220:duration=4.5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest',
+      sourceMp4
+    ]);
+
+    // 2. Create 2 real spoken WAV clips totaling 3.50s (1.75s each) — miniature of 35s TTS on 45s video
+    const defaultAdapters = createDefaultOriginalRecapAdapters({});
+    const rawWav1 = path.join(tmpDir, 'raw1.wav');
+    const rawWav2 = path.join(tmpDir, 'raw2.wav');
+    for (const [wav, freq] of [[rawWav1, 440], [rawWav2, 520]] as const) {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-f', 'lavfi', '-i', `sine=frequency=${freq}:duration=1.75`,
+        '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le',
+        wav
+      ]);
+    }
+
+    const sentences = [
+      { index: 1, text: 'ပထမအပိုင်း ဇာတ်ဝင်ခန်း ဖြစ်ပါတယ်။', refSec: 1.0, visualHint: 'First half' },
+      { index: 2, text: 'ဒုတိယအပိုင်း ဇာတ်ဝင်ခန်း ဖြစ်ပါတယ်။', refSec: 3.5, visualHint: 'Second half' }
+    ];
+    const plan = buildOriginalFullDurationPlan({
+      sentences,
+      rawVoiceDurationsSec: [1.75, 1.75],
+      sourceDurationSec: 4.5
+    });
+    assert.equal(plan.totalSlotDurationSec, 4.5);
+
+    const paddedClips: string[] = [];
+    const matchedItems: Array<{ match: any; voiceItem: any }> = [];
+    for (let i = 0; i < plan.slots.length; i++) {
+      const slot = plan.slots[i];
+      const filter = buildOriginalClipTimingFilter(slot);
+      assert.ok(filter, 'Expected silence-pad filter for 3.5s TTS on 4.5s video');
+      const paddedPath = path.join(tmpDir, `padded_${i + 1}.wav`);
+      const adj = await defaultAdapters.applyTempoToAudio(i === 0 ? rawWav1 : rawWav2, paddedPath, filter);
+      assert.ok(Math.abs(adj.durationSec - slot.slotDurationSec) <= 0.05, `Expected padded clip ~${slot.slotDurationSec}s, got ${adj.durationSec}s`);
+      paddedClips.push(adj.wavPath);
+      matchedItems.push({
+        match: {
+          sentenceIndex: slot.sentenceIndex,
+          relStartSec: slot.visualStartSec,
+          relEndSec: slot.visualEndSec,
+          absStartSec: slot.visualStartSec,
+          absEndSec: slot.visualEndSec,
+          reason: 'Original slot',
+          needsFallback: false
+        },
+        voiceItem: {
+          sentenceIndex: slot.sentenceIndex,
+          text: sentences[i].text,
+          voiceStartSec: slot.voiceStartSec,
+          voiceEndSec: slot.voiceEndSec,
+          voiceDurationSec: slot.slotDurationSec,
+          visualStartSec: slot.visualStartSec,
+          visualEndSec: slot.visualEndSec,
+          visualDurationSec: slot.slotDurationSec,
+          tempoRatio: slot.tempoRatio,
+          rawVoiceDurationSec: slot.rawVoiceDurationSec
+        }
+      });
+    }
+
+    const masterWav = path.join(tmpDir, 'master.wav');
+    const assembled = await defaultAdapters.assembleVoiceoverMaster(paddedClips, masterWav);
+    assert.ok(Math.abs(assembled.durationSec - 4.5) <= 0.08, `Expected master WAV ~4.50s, got ${assembled.durationSec}s`);
+
+    const probe = await defaultAdapters.probeVideo(sourceMp4);
+    await defaultAdapters.renderFinalVideo({
+      jobId: 'test_orig_real',
+      sourcePath: sourceMp4,
+      probe,
+      matchedItems,
+      masterVoicePath: assembled.wavPath,
+      bgmPath: null,
+      sfxPath: null,
+      audioMix: buildAudioMixFilterGraph({
+        useOriginalAudio: false,
+        hasSourceAudio: probe.hasAudio,
+        hasBgm: false,
+        hasSfx: false
+      }),
+      assFilePath: null,
+      outputVideoPath: outMp4
+    });
+
+    const outProbe = await defaultAdapters.probeVideo(outMp4);
+    assert.ok(
+      Math.abs(outProbe.durationSec - 4.5) <= 0.15,
+      `Expected final rendered MP4 duration ~4.50s (matching original), got ${outProbe.durationSec}s`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

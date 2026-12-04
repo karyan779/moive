@@ -276,8 +276,62 @@ export function resolveThumbnailDimensions(aspectRatio: string): {
 }
 
 /**
- * Derives video-matched Burmese/English fallback recap titles directly from the video's
- * generated script/cues and filename so title auto-selection always works instantly.
+ * Cleans and validates that a recap title is strictly written in Burmese (Myanmar Unicode).
+ * Removes foreign parentheticals/brackets (e.g. "(The Curse)" or "《怨尸》") and rejects
+ * titles that are predominantly English/Latin/CJK or lack Myanmar characters.
+ */
+export function sanitizeBurmeseTitle(raw: string): string {
+  const withoutForeignBrackets = String(raw || '')
+    .replace(/\([^()\u1000-\u109F]*\)/g, ' ')
+    .replace(/\[[^\[\]\u1000-\u109F]*\]/g, ' ')
+    .replace(/《[^》\u1000-\u109F]*》/g, ' ')
+    .replace(/[“”"']/g, '')
+    .replace(/[။\.!]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const clean = stripPartSuffixFromTitle(withoutForeignBrackets)
+    .replace(/^[-–—:|/\\]+|[-–—:|/\\]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!clean || clean.length < 4) return '';
+
+  const myanmarMatches = clean.match(/[\u1000-\u109F]/g) || [];
+  if (myanmarMatches.length < 3) return '';
+
+  // Strip stray Latin/CJK words if Burmese text is already substantial, or reject mostly-foreign titles
+  const foreignMatches = clean.match(/[A-Za-z\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F]/g) || [];
+  if (foreignMatches.length > 0) {
+    // Reject if foreign characters are a major part of the title
+    if (foreignMatches.length > myanmarMatches.length * 0.25) {
+      return '';
+    }
+    const burmeseOnly = clean
+      .replace(/[A-Za-z\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F]+/g, ' ')
+      .replace(/\(\s*\)/g, '')
+      .replace(/\s+/g, ' ')
+      .replace(/^[-–—:|/\\]+|[-–—:|/\\]+$/g, '')
+      .trim();
+    const remainMyanmar = burmeseOnly.match(/[\u1000-\u109F]/g) || [];
+    if (remainMyanmar.length < 3) return '';
+    return burmeseOnly;
+  }
+
+  return clean;
+}
+
+const DEFAULT_BURMESE_FALLBACK_TITLES = [
+  'ဘယ်သူမှ မထင်မှတ်ထားတဲ့ လျှို့ဝှက်အမှန်တရား',
+  'နောက်ဆုံးစက္ကန့်အထိ ရင်ခုန်ရမယ့် ဇာတ်သိမ်း',
+  'အတိတ်က ကျိန်စာကြောင့် ပြောင်းလဲသွားတဲ့ ဘဝ',
+  'တိတ်ဆိတ်မှုနောက်ကွယ်က ကြောက်မက်ဖွယ် လျှို့ဝှက်ချက်',
+  'အသက်နဲ့ရင်းပြီး ဖော်ထုတ်ခဲ့ရတဲ့ အဖြစ်မှန်'
+];
+
+/**
+ * Derives video-matched strictly Burmese fallback recap titles directly from the video's
+ * generated script/cues and title so all 5 title options are always 100% Burmese.
  */
 export function extractLocalFallbackTitles(params: {
   scriptText?: string;
@@ -298,12 +352,7 @@ export function extractLocalFallbackTitles(params: {
 
   const candidates: string[] = [];
   const pushClean = (val: string) => {
-    const clean = stripPartSuffixFromTitle(
-      String(val || '')
-        .replace(/[။\.!]+$/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-    );
+    const clean = sanitizeBurmeseTitle(val);
     if (!clean || clean.length < 4) return;
     const clusters = splitBurmeseClusters(clean);
     let clipped = clean;
@@ -328,12 +377,12 @@ export function extractLocalFallbackTitles(params: {
     if (climaxCue) pushClean(climaxCue);
   }
 
-  if (params.scriptText && candidates.length < 3) {
+  if (params.scriptText && candidates.length < 5) {
     const sentences = params.scriptText
       .split(/[။\n.!?]+/)
       .map((s) => s.trim())
       .filter((s) => s.length >= 8);
-    for (const s of sentences.slice(0, 3)) {
+    for (const s of sentences.slice(0, 5)) {
       pushClean(s);
     }
   }
@@ -342,15 +391,9 @@ export function extractLocalFallbackTitles(params: {
     pushClean(rawTitle);
   }
 
-  if (candidates.length === 0) {
-    pushClean('မထင်မှတ်ထားတဲ့ ဇာတ်လမ်းအလှည့်အပြောင်း');
-    pushClean('နောက်ဆုံးအချိန်ထိ ရင်ခုန်ရမယ့် ဇာတ်ကားကောင်း');
-    pushClean('ဘယ်သူမှ မသိခဲ့တဲ့ လျှို့ဝှက်ချက်');
-  } else if (candidates.length === 1) {
-    pushClean(`${candidates[0]} — ရင်ခုန်စရာ ဇာတ်သိမ်း`);
-    pushClean('မထင်မှတ်ထားတဲ့ ဇာတ်လမ်းအလှည့်အပြောင်း');
-  } else if (candidates.length === 2) {
-    pushClean('နောက်ဆုံးအချိန်ထိ ရင်ခုန်ရမယ့် ဇာတ်ကား');
+  for (const fallback of DEFAULT_BURMESE_FALLBACK_TITLES) {
+    if (candidates.length >= 5) break;
+    pushClean(fallback);
   }
 
   return candidates.slice(0, 5);
@@ -571,22 +614,15 @@ export function normalizeDirectorAnalysisResult(params: {
 
   const rawTitles = Array.isArray(params.raw?.suggested_titles)
     ? params.raw!.suggested_titles
-        .map((t) => stripPartSuffixFromTitle(String(t || '').trim()))
+        .map((t) => sanitizeBurmeseTitle(String(t || '').trim()))
         .filter((t) => t.length >= 4)
     : [];
-  const defaultExtraTitles = [
-    'ဘယ်သူမှ မထင်မှတ်ထားတဲ့ လျှို့ဝှက်အမှန်တရား',
-    'နောက်ဆုံးစက္ကန့်အထိ ရင်ခုန်ရမယ့် ဇာတ်သိမ်း',
-    'အတိတ်က ကျိန်စာကြောင့် ပြောင်းလဲသွားတဲ့ ဘဝ',
-    'တိတ်ဆိတ်မှုနောက်ကွယ်က ကြောက်မက်ဖွယ် လျှို့ဝှက်ချက်',
-    'အသက်နဲ့ရင်းပြီး ဖော်ထုတ်ခဲ့ရတဲ့ အဖြစ်မှန်'
-  ];
   const suggested_titles = Array.from(
-    new Set([...rawTitles, ...localFallbacks, ...defaultExtraTitles])
+    new Set([...rawTitles, ...localFallbacks, ...DEFAULT_BURMESE_FALLBACK_TITLES])
   ).slice(0, 5);
 
   const selected_title =
-    stripPartSuffixFromTitle(String(params.raw?.selected_title || '').trim()) ||
+    sanitizeBurmeseTitle(String(params.raw?.selected_title || '').trim()) ||
     suggested_titles[0] ||
     'မထင်မှတ်ထားတဲ့ ဇာတ်လမ်းအလှည့်အပြောင်း';
 
@@ -1069,3 +1105,356 @@ export function deleteSeriesPreset(presetId: string, userId?: string): SavedSeri
   }
   return next;
 }
+
+export type GeminiThumbnailPromptStyleId =
+  | 'gemini_video_my'
+  | 'gemini_video_en_cinema'
+  | 'gemini_video_thriller'
+  | 'gemini_video_drama'
+  | 'gemini_video_split'
+  | 'gemini_video_clean';
+
+export interface GeminiThumbnailPromptItem {
+  id: GeminiThumbnailPromptStyleId;
+  labelMy: string;
+  labelEn: string;
+  badge: string;
+  descriptionMy: string;
+  descriptionEn: string;
+  prompt: string;
+}
+
+export type ThumbnailPrependFitMode = 'crop' | 'pad';
+
+function describeAspectRatioForPrompt(aspectRatio?: string): {
+  ratio: string;
+  orientationEn: string;
+  orientationMy: string;
+} {
+  const r = String(aspectRatio || '9:16').trim();
+  if (r === '16:9') {
+    return {
+      ratio: '16:9',
+      orientationEn: 'Widescreen Landscape 16:9 (YouTube / Cinema)',
+      orientationMy: '16:9 အလျားလိုက် (YouTube / Cinema)'
+    };
+  }
+  if (r === '1:1') {
+    return {
+      ratio: '1:1',
+      orientationEn: 'Square 1:1 (Facebook / Instagram Feed)',
+      orientationMy: '1:1 စတုရန်း (Facebook / Feed)'
+    };
+  }
+  if (r === '4:5') {
+    return {
+      ratio: '4:5',
+      orientationEn: 'Vertical Portrait 4:5 (Facebook / Instagram)',
+      orientationMy: '4:5 ဒေါင်လိုက် (Facebook / IG)'
+    };
+  }
+  if (r === '3:4') {
+    return {
+      ratio: '3:4',
+      orientationEn: 'Portrait 3:4 (Classic Poster)',
+      orientationMy: '3:4 ပိုစတာအချိုး'
+    };
+  }
+  return {
+    ratio: '9:16',
+    orientationEn: 'Vertical Full-Screen Portrait 9:16 (TikTok / Reels / Shorts)',
+    orientationMy: '9:16 ဒေါင်လိုက်အပြည့် (TikTok / Reels / Shorts)'
+  };
+}
+
+/**
+ * Builds a comprehensive 6-style prompt suite specifically designed for attaching
+ * the recap video + pasting the prompt into the Gemini App to generate a ready-to-use
+ * movie recap thumbnail containing BOTH the selected Title and Part badge (အပိုင်း (X)).
+ *
+ * CRITICAL: Every prompt strictly commands Gemini to extract REAL characters, outfits,
+ * and iconic scenes directly from the user's attached video — NEVER injecting generic
+ * fallback scene text (e.g. dark corridors/hallways) that would override the real video!
+ */
+export function buildGeminiThumbnailPromptSuite(params: {
+  selectedTitle: string;
+  partNumber: ThumbnailPartNumber;
+  aspectRatio?: string;
+  storySummary?: string;
+  sceneHint?: string;
+  originalMovieTitle?: string;
+}): GeminiThumbnailPromptItem[] {
+  const cleanTitle =
+    stripPartSuffixFromTitle(params.selectedTitle || '') ||
+    'မထင်မှတ်ထားတဲ့ ဇာတ်လမ်းအလှည့်အပြောင်း';
+  const partBadge = formatPartBadgeLabel(params.partNumber);
+  const fullHeadline = partBadge ? `${cleanTitle} — ${partBadge}` : cleanTitle;
+  const ar = describeAspectRatioForPrompt(params.aspectRatio);
+
+  const partInstructionMy = partBadge
+    ? `• အပိုင်းစာသား (Part Badge) — "${partBadge}" ကို အနီရောင်နဲ့ ရွှေရောင်ဘောင်ခတ်ထားတဲ့ Cinema Badge လှလှလေးထဲမှာ ထင်ထင်ရှားရှား ထည့်ပေးပါ။`
+    : `• အပိုင်းစာသား (Part Badge) မထည့်ပါနဲ့ (ခေါင်းစဉ်တစ်ခုတည်းသာ သပ်သပ်ရပ်ရပ် ထည့်ပေးပါ)။`;
+
+  const partInstructionEn = partBadge
+    ? `- Episode Part Plaque: Render the EXACT Burmese text "${partBadge}" inside a sleek crimson-red and brushed-gold cinematic ribbon badge placed cleanly right beneath the main title.`
+    : `- Do NOT render any part number or episode badge; render ONLY the main Burmese title cleanly.`;
+
+  return [
+    {
+      id: 'gemini_video_my',
+      labelMy: 'Video ထဲက အကောင်းဆုံး Scene (မြန်မာ)',
+      labelEn: 'Best Real Video Scene (Burmese)',
+      badge: 'Recommended',
+      descriptionMy: 'တွဲပို့ထားတဲ့ Video ထဲက တကယ့်ဇာတ်ကောင်နဲ့ အလှဆုံး/စိတ်ဝင်စားဖို့အကောင်းဆုံး Scene တစ်ခုကို တိုက်ရိုက်ယူပြီး Thumbnail ထုတ်ပေးမယ့် Prompt။',
+      descriptionEn: 'Extracts the real hero scene & exact characters directly from your attached video in Burmese.',
+      prompt: [
+        `အခုတွဲပို့ထားတဲ့ Video ကို အစအဆုံး သေချာကြည့်ပြီး အဲ့ဒီ Video ထဲက တကယ့်အကောင်းဆုံးနဲ့ စိတ်ဝင်စားဖို့အကောင်းဆုံး Scene (ဇာတ်ဝင်ခန်း) တစ်ခုကို တိုက်ရိုက်ရွေးယူကာ Movie Recap Thumbnail ပုံ ၁ ပုံ ဖန်တီးပေးပါ။`,
+        ``,
+        `[မဖြစ်မနေ လိုက်နာရမည့် Video Scene စည်းကမ်း]`,
+        `• Video ထဲမှာ တကယ်ပါနေတဲ့ အဓိကဇာတ်ကောင်ရဲ့ မျက်နှာ၊ ဆံပင်၊ အဝတ်အစား နဲ့ တကယ့်နောက်ခံနေရာ (Real Scene & Background from this exact video) ကိုပဲ တစ်ထပ်တည်းအတိအကျ ယူသုံးပေးပါ။`,
+        `• Video ထဲမှာ မပါတဲ့ တခြားလူစိမ်းမျက်နှာတွေ၊ စိတ်ကူးယဉ် စင်္ကြံလမ်း/အခန်းမှောင်တွေ လုံးဝအသစ်ထွင်မထည့်ပါနဲ့။`,
+        `• Video ထဲက မူရင်းစာတန်းတွေ၊ Watermark တွေ၊ Logo တွေကို လုံးဝဖယ်ရှားပြီး 8K ရုပ်ရှင်ပိုစတာလို ကြည်လင်ပြတ်သားအောင် ပြန်ပြင်ပေးပါ။`,
+        `• ပုံအချိုး (Aspect Ratio): ${ar.orientationMy}`,
+        ``,
+        `[ပုံပေါ်တွင် မဖြစ်မနေ ထည့်ရမည့် စာသားများ — စာလုံးပေါင်းအတိအကျ]`,
+        `• အဓိကခေါင်းစဉ် (Main Title) — "${cleanTitle}" ကို ဇာတ်ကောင်မျက်နှာမဖုံးဘဲ လွတ်တဲ့အပိုင်းမှာ 3D ရွှေရောင်ဖောင်းကြွ မြန်မာစာလုံးကြီးကြီး (Bold Metallic Gold 3D Burmese text with black outline & shadow) နဲ့ ဖတ်ရလွယ်အောင် ရေးပေးပါ။`,
+        partInstructionMy,
+        `• အပေါ်က မြန်မာစာသားကလွဲပြီး တခြား အင်္ဂလိပ်စာ၊ တရုတ်စာ၊ ရေစာ လုံးဝမထည့်ပါနဲ့။`
+      ].join('\n')
+    },
+    {
+      id: 'gemini_video_en_cinema',
+      labelMy: 'အရှိန်အမြင့်ဆုံး Climax Scene (8K)',
+      labelEn: 'Peak Climax Frame (8K Poster)',
+      badge: 'Climax 8K',
+      descriptionMy: 'Video ထဲက အက်ရှင်/ထိပ်တိုက်တွေ့ဆုံမှု အပြင်းထန်ဆုံး Climax Scene အစစ်ကို 8K ရုပ်ရှင်ပိုစတာအဖြစ် ပြောင်းပေးမယ့် Prompt။',
+      descriptionEn: 'Selects the most dramatic climax/action frame directly from your attached video with exact characters & setting.',
+      prompt: [
+        `Watch the entire attached video and extract the SINGLE MOST DRAMATIC CLIMAX OR PEAK ACTION SCENE directly from this video to create ONE ultra-sharp 8K movie recap thumbnail (${ar.ratio} — ${ar.orientationEn}).`,
+        ``,
+        `STRICT VIDEO-FIDELITY RULES (CRITICAL):`,
+        `- You MUST base the image 100% on a REAL frame/moment actually shown in the attached video.`,
+        `- Faithfully keep the EXACT real actor(s), facial features, hairstyle, clothing/costume, props, and real physical location/environment visible in the attached video.`,
+        `- DO NOT invent generic characters, DO NOT place anyone in a fake dark hallway/corridor, and DO NOT invent scenes that are not in the attached video.`,
+        `- Remove all original video subtitles, Chinese/English captions, blur bars, and watermarks cleanly; enhance sharpness, lighting depth, and film clarity to true 8K live-action cinema poster quality.`,
+        ``,
+        `MANDATORY BURMESE TYPOGRAPHY (SPELL EXACTLY AS WRITTEN — ZERO TYPOS):`,
+        `- Main Headline: Render the EXACT Myanmar Unicode text "${cleanTitle}" in large, bold, ultra-legible 3D gold beveled lettering with thick black outline and drop shadow, positioned cleanly so it never covers the characters' faces.`,
+        partInstructionEn,
+        `- Do NOT add any other random words, English labels, or watermarks.`
+      ].join('\n')
+    },
+    {
+      id: 'gemini_video_thriller',
+      labelMy: 'မျက်နှာအမူအရာ အနီးကပ် (Close-Up)',
+      labelEn: 'Intense Facial Close-Up',
+      badge: 'High CTR',
+      descriptionMy: 'Video ထဲက ဇာတ်ကောင်ရဲ့ အံ့သြမှု/ဒေါသ/ကြောက်ရွံ့မှု အပြင်းထန်ဆုံး မျက်နှာအနီးကပ် Close-Up Scene ကို ယူထုတ်မယ့် Prompt။',
+      descriptionEn: 'Captures the strongest emotional facial close-up of the real protagonist from your attached video.',
+      prompt: [
+        `Scan the attached video and find the EXACT moment where the main character shows the strongest, most intense facial expression (shock, anger, tears, fear, or fierce determination), then turn that REAL video moment into a high-CTR movie recap thumbnail (${ar.ratio} — ${ar.orientationEn}).`,
+        ``,
+        `FRAMING & VIDEO ACCURACY:`,
+        `- Tight, cinematic close-up portrait of the EXACT real main character from the attached video — keep their real face, hair, costume, and real background from that scene (blurred softly with shallow depth-of-field).`,
+        `- NEVER replace the character with a generic person and NEVER invent an unrelated hallway/corridor background.`,
+        `- Enhance skin detail, eye catchlights, and dramatic contrast from the original scene while removing all video subtitles and watermarks.`,
+        ``,
+        `EXACT TEXT OVERLAY (MYANMAR UNICODE):`,
+        `- Main Title: "${cleanTitle}" in crisp, heavy 3D golden-amber Burmese display typography with strong dark outline placed cleanly at the bottom or top margin away from the eyes.`,
+        partInstructionEn,
+        `- Render ONLY the exact Burmese text specified above; no other words anywhere on the image.`
+      ].join('\n')
+    },
+    {
+      id: 'gemini_video_drama',
+      labelMy: 'ဇာတ်ကောင် ထိပ်တိုက်တွေ့ခန်း (Face-Off)',
+      labelEn: 'Character Confrontation Poster',
+      badge: 'Drama',
+      descriptionMy: 'Video ထဲက အဓိကဇာတ်ကောင် ၂ ဦး ထိပ်တိုက်ရင်ဆိုင်နေတဲ့ Scene အစစ်ကို ရုပ်ရှင်ပိုစတာပုံစံ ထုတ်ပေးမယ့် Prompt။',
+      descriptionEn: 'Extracts the strongest two-character face-off or emotional confrontation directly from your attached video.',
+      prompt: [
+        `Watch the attached video and pick the single most compelling TWO-CHARACTER CONFRONTATION, STANDOFF, OR EMOTIONAL INTERACTION actually shown in the video, and transform that real scene into a theatrical movie recap thumbnail (${ar.ratio} — ${ar.orientationEn}).`,
+        ``,
+        `SCENE & CHARACTER FIDELITY:`,
+        `- Keep the EXACT real people, outfits, poses, props, and real location from the attached video (e.g., courtyard, palace, living room, street, office — whatever is actually in the video!).`,
+        `- NEVER invent fake characters or generic dark corridors not present in the video.`,
+        `- Apply rich theatrical cinema lighting and 8K photo clarity matching the real scene's mood; completely erase original video captions and watermarks.`,
+        ``,
+        `EXACT TEXT OVERLAY (MYANMAR UNICODE):`,
+        `- Main Title: "${cleanTitle}" in commanding embossed metallic gold Burmese lettering with thick black stroke and cinematic shadow.`,
+        partInstructionEn,
+        `- Only render the exact Burmese title${partBadge ? ' and part badge' : ''}; zero extra text or logos.`
+      ].join('\n')
+    },
+    {
+      id: 'gemini_video_split',
+      labelMy: 'Video Scene ၂ ခု နှိုင်းယှဉ် (Split 2-Scene)',
+      labelEn: '2-Scene Split (Start vs Climax)',
+      badge: 'Viral Split',
+      descriptionMy: 'Video ထဲက အစပိုင်း Scene ၁ ခုနဲ့ အဆုံး/Climax Scene ၁ ခုကို ၂ ခြမ်းခွဲနှိုင်းယှဉ်ပြမယ့် Viral Thumbnail Prompt။',
+      descriptionEn: 'Combines TWO different real moments from your attached video (opening vs climax twist) in a crisp split layout.',
+      prompt: [
+        `Watch the attached video from beginning to end and create a viral 2-PANEL SPLIT movie recap thumbnail (${ar.ratio} — ${ar.orientationEn}) using TWO DIFFERENT REAL SCENES taken directly from the attached video:`,
+        `- Panel 1 (Top/Left): A real opening or setup moment from the first half of the attached video.`,
+        `- Panel 2 (Bottom/Right): The biggest twist, confrontation, or shocking climax moment from the second half of the attached video.`,
+        ``,
+        `STRICT RULES:`,
+        `- Both panels MUST faithfully show the real actors, costumes, props, and authentic locations from the attached video (zero invented characters, zero fake hallways, zero cartoons).`,
+        `- Cleanly separate the two panels with a sleek thin cinematic divider and remove all original video subtitles/watermarks.`,
+        ``,
+        `EXACT TEXT OVERLAY (MYANMAR UNICODE):`,
+        `- Place the main Burmese title "${cleanTitle}" prominently across the center/upper dark cinematic band in bold white-and-gold 3D typography with heavy black outline.`,
+        partInstructionEn,
+        `- Render ONLY the exact Burmese text specified above (${fullHeadline}).`
+      ].join('\n')
+    },
+    {
+      id: 'gemini_video_clean',
+      labelMy: 'Video အကောင်းဆုံး Scene (စာမပါ ပုံသီးသန့်)',
+      labelEn: 'Best Video Scene (Clean No-Text)',
+      badge: 'No Text',
+      descriptionMy: 'Video ထဲက အကောင်းဆုံး Scene ကို စာသားလုံးဝမပါဘဲ 8K ပုံသီးသန့်ထုတ်ပြီး ဒီ App ထဲမှာ မြန်မာစာတန်း Auto ကပ်ချင်သူများအတွက်။',
+      descriptionEn: 'Extracts & upscales the single best real frame from your attached video with zero text so you can overlay Burmese title here.',
+      prompt: [
+        `Watch the attached video and pick the SINGLE BEST, MOST VISUALLY STRIKING REAL SCENE from the video to recreate as ONE clean, text-free 8K live-action movie poster frame (${ar.ratio} — ${ar.orientationEn}).`,
+        ``,
+        `STRICT RULES:`,
+        `- Keep the EXACT real character(s), clothing, props, and actual background location from the attached video — do NOT invent different characters or fake dark corridors.`,
+        `- Remove all subtitles, captions, blur boxes, and watermarks from the video and upscale the real scene to crisp 8K theatrical film photography quality.`,
+        `- Leave clean visual breathing room near the top edge for adding a title later.`,
+        `- STRICTLY ZERO TEXT, ZERO LETTERS, ZERO NUMBERS, ZERO LOGOS anywhere on the image.`
+      ].join('\n')
+    }
+  ];
+}
+
+/**
+ * Safely parses a local generated MP4 filename from either a server API URL
+ * (`/api/recap/video/<name>` or `/api/original-recap/video/<name>`) or a bare filename.
+ * Rejects path traversal, subdirectories, and non-MP4 files.
+ */
+export function parseSafeLocalVideoFilename(videoUrlOrFilename: string): string | null {
+  const raw = String(videoUrlOrFilename || '').trim();
+  if (!raw) return null;
+  const withoutQuery = raw.split('?')[0].split('#')[0];
+  let candidate = withoutQuery;
+  if (withoutQuery.startsWith('/api/recap/video/')) {
+    candidate = withoutQuery.slice('/api/recap/video/'.length);
+  } else if (withoutQuery.startsWith('/api/original-recap/video/')) {
+    candidate = withoutQuery.slice('/api/original-recap/video/'.length);
+  } else if (/^https?:\/\//i.test(withoutQuery)) {
+    try {
+      const parsed = new URL(withoutQuery);
+      if (parsed.pathname.startsWith('/api/recap/video/')) {
+        candidate = parsed.pathname.slice('/api/recap/video/'.length);
+      } else if (parsed.pathname.startsWith('/api/original-recap/video/')) {
+        candidate = parsed.pathname.slice('/api/original-recap/video/'.length);
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  try {
+    candidate = decodeURIComponent(candidate);
+  } catch {
+    return null;
+  }
+  if (!candidate || candidate.includes('/') || candidate.includes('\\') || candidate.includes('..')) {
+    return null;
+  }
+  if (!/^[a-zA-Z0-9._-]+\.mp4$/i.test(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+export function clampThumbnailIntroDuration(sec: number): number {
+  const n = Number(sec);
+  if (!Number.isFinite(n)) return 1.5;
+  return Math.round(Math.min(5.0, Math.max(0.3, n)) * 100) / 100;
+}
+
+/**
+ * Resolves exact even target video dimensions when prepending a thumbnail intro.
+ * When `targetAspectRatio` is omitted or `'original'`, preserves the source video's exact dimensions.
+ */
+export function resolveThumbnailPrependDimensions(params: {
+  srcW: number;
+  srcH: number;
+  targetAspectRatio?: string;
+}): { width: number; height: number } {
+  const safeSrcW = Math.max(160, Math.floor((Number(params.srcW) || 720) / 2) * 2);
+  const safeSrcH = Math.max(160, Math.floor((Number(params.srcH) || 1280) / 2) * 2);
+  const ar = String(params.targetAspectRatio || 'original').trim();
+  if (!ar || ar === 'original') {
+    return { width: safeSrcW, height: safeSrcH };
+  }
+  const isHd = Math.max(safeSrcW, safeSrcH) >= 1400;
+  const presets: Record<string, { width: number; height: number }> = isHd
+    ? {
+        '9:16': { width: 1080, height: 1920 },
+        '16:9': { width: 1920, height: 1080 },
+        '1:1': { width: 1080, height: 1080 },
+        '4:5': { width: 1080, height: 1350 },
+        '3:4': { width: 1080, height: 1440 }
+      }
+    : {
+        '9:16': { width: 720, height: 1280 },
+        '16:9': { width: 1280, height: 720 },
+        '1:1': { width: 720, height: 720 },
+        '4:5': { width: 720, height: 900 },
+        '3:4': { width: 720, height: 960 }
+      };
+  return presets[ar] || { width: safeSrcW, height: safeSrcH };
+}
+
+/**
+ * Builds a deterministic FFmpeg `filter_complex` string that prepends a still thumbnail image
+ * (input 0, looped for `introDurationSec`) cleanly ahead of the main recap video (input 1),
+ * ensuring matching dimensions, SAR=1, FPS, yuv420p, and synchronized 44.1kHz stereo audio.
+ */
+export function buildThumbnailPrependFfmpegFilter(params: {
+  targetW: number;
+  targetH: number;
+  targetFps: number;
+  introDurationSec: number;
+  fitMode: ThumbnailPrependFitMode;
+  hasMainAudio: boolean;
+}): { filterComplex: string; videoMap: string; audioMap: string | null } {
+  const w = Math.max(160, Math.floor(params.targetW / 2) * 2);
+  const h = Math.max(160, Math.floor(params.targetH / 2) * 2);
+  const fps = Math.max(15, Math.min(60, Math.round(params.targetFps || 30)));
+  const dur = clampThumbnailIntroDuration(params.introDurationSec);
+
+  const thumbChain =
+    params.fitMode === 'pad'
+      ? `[0:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},boxblur=24:4,setsar=1[tbg];` +
+        `[0:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,setsar=1[tfg];` +
+        `[tbg][tfg]overlay=(W-w)/2:(H-h)/2,fps=${fps},format=yuv420p,trim=duration=${dur},setpts=PTS-STARTPTS[vthumb]`
+      : `[0:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1,fps=${fps},format=yuv420p,trim=duration=${dur},setpts=PTS-STARTPTS[vthumb]`;
+
+  const mainVideoChain =
+    `[1:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,` +
+    `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},format=yuv420p,setpts=PTS-STARTPTS[vmain]`;
+
+  if (params.hasMainAudio) {
+    const thumbAudioChain = `anullsrc=r=44100:cl=stereo,atrim=duration=${dur},asetpts=PTS-STARTPTS[athumb]`;
+    const mainAudioChain = `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[amain]`;
+    const concatChain = `[vthumb][athumb][vmain][amain]concat=n=2:v=1:a=1[vout][aout]`;
+    return {
+      filterComplex: `${thumbChain};${mainVideoChain};${thumbAudioChain};${mainAudioChain};${concatChain}`,
+      videoMap: '[vout]',
+      audioMap: '[aout]'
+    };
+  }
+
+  const concatChain = `[vthumb][vmain]concat=n=2:v=1:a=0[vout]`;
+  return {
+    filterComplex: `${thumbChain};${mainVideoChain};${concatChain}`,
+    videoMap: '[vout]',
+    audioMap: null
+  };
+}
+
