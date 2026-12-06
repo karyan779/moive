@@ -1375,9 +1375,19 @@ test('Pro Director Flow upgrades: Story Combos, 22 AI Voices, Subtitle Language 
   assert.equal(horrorCombo.scriptStyle, 'Storytelling');
   assert.equal(horrorCombo.narrationTone, 'Dramatic');
 
-  // 2) Expanded 22 AI Voices (10 original + 12 Pro Studio voices) without mutating base VOICE_OPTIONS
+  // 2) Expanded 32 AI Voices (12 Free No-API-Key Edge Neural + 20 Pro Studio voices)
   assert.equal(PRO_DIRECTOR_EXTRA_VOICES.length, 12);
-  assert.equal(PRO_DIRECTOR_VOICE_OPTIONS.length, 22);
+  assert.equal(PRO_DIRECTOR_VOICE_OPTIONS.length, 32);
+  const freeDirectorVoices = PRO_DIRECTOR_VOICE_OPTIONS.filter((v) => v.tier === 'free');
+  assert.equal(freeDirectorVoices.length, 12);
+  for (const fv of freeDirectorVoices) {
+    const spec = resolveOriginalRecapVoiceSpec(fv.id, 'Burmese');
+    assert.equal(spec.engine, 'edge-neural', `Expected ${fv.id} to use edge-neural (no API key)`);
+    assert.ok(spec.edgeVoiceName === 'my-MM-ThihaNeural' || spec.edgeVoiceName === 'my-MM-NilarNeural');
+    assert.ok(spec.edgeRate && spec.edgePitch);
+  }
+  assert.equal(resolveOriginalRecapVoiceSpec('free_cinema_male', 'Burmese').edgePitch, '-12Hz');
+  assert.equal(resolveOriginalRecapVoiceSpec('free_anime_female', 'Burmese').edgePitch, '+16Hz');
   assert.equal(resolveOriginalRecapVoiceSpec('algenib', 'Burmese').geminiVoiceName, 'Algenib');
   assert.equal(resolveOriginalRecapVoiceSpec('achernar', 'English').geminiVoiceName, 'Achernar');
   assert.equal(resolveOriginalRecapVoiceSpec('despina', 'Thai').geminiVoiceName, 'Despina');

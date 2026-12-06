@@ -354,10 +354,10 @@ const WORKER_CONTROL_ITEMS: ReadonlyArray<{
   },
   {
     key: 'edgeTtsWorkers',
-    labelEn: 'Edge TTS Voice',
-    labelMy: 'Edge TTS (Thiha / Nilar)',
-    hintEn: 'Max 30 parallel voice threads',
-    hintMy: 'အများဆုံး ၃၀ ခုအထိ တိုးနိုင်သည်'
+    labelEn: 'Edge TTS Voice (12 Free)',
+    labelMy: 'Edge TTS (အခမဲ့ ၁၂ မျိုး · API Key မလို)',
+    hintEn: 'Max 30 parallel voice threads (No API Key)',
+    hintMy: 'အများဆုံး ၃၀ ခုအထိ တိုးနိုင်သည် (API Key မလို)'
   },
   {
     key: 'geminiTtsWorkers',
@@ -1905,12 +1905,14 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     value: m.id,
     label: m.label
   }));
+  const freeDirectorVoiceCount = PRO_DIRECTOR_VOICE_OPTIONS.filter((v) => v.tier === 'free').length;
+  const proDirectorVoiceCount = PRO_DIRECTOR_VOICE_OPTIONS.length - freeDirectorVoiceCount;
   const voiceOptions: DarkSelectOption[] = PRO_DIRECTOR_VOICE_OPTIONS.map((v) => ({
     value: v.id,
     label: uiLang === 'my' ? v.nameMy : v.nameEn,
-    sublabel: v.tone,
+    sublabel: v.tier === 'free' ? `${v.tone} · API Key မလို` : v.tone,
     orbGradient: v.orbGradient,
-    badge: v.tier === 'free' ? 'Neural' : 'Studio'
+    badge: v.tier === 'free' ? 'Free · No Key' : 'Studio'
   }));
 
   const stageProgressPercent = computeFlowProgressPercent(stages);
@@ -3154,7 +3156,9 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                           : `Narrator AI Voice (${PRO_DIRECTOR_VOICE_OPTIONS.length} Voices)`}
                       </span>
                       <span className="text-[10px] text-stone-500 dark:text-slate-400">
-                        Thiha · Nilar · 20 Studio Pro
+                        {uiLang === 'my'
+                          ? `Free (API Key မလို) ${freeDirectorVoiceCount} · Studio Pro ${proDirectorVoiceCount}`
+                          : `${freeDirectorVoiceCount} Free (No Key) · ${proDirectorVoiceCount} Studio Pro`}
                       </span>
                     </div>
                     <div className="flex items-stretch gap-2">

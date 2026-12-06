@@ -277,7 +277,12 @@ export interface OriginalRecapCreditAuthResult {
 }
 
 export interface OriginalRecapRouterOptions {
-  synthesizeEdgeNeuralMp3?: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+  synthesizeEdgeNeuralMp3?: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
   downloadR2VideoToLocal?: (r2ObjectKey: string, destPath: string) => Promise<boolean>;
   resizeExportVideo?: (params: {
     sourceFilePath: string;

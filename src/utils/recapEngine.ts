@@ -5,6 +5,16 @@ export type TranslateAudioMode = 'dub' | 'captions-only';
 export type VoiceGender =
   | 'male'
   | 'female'
+  | 'free_cinema_male'
+  | 'free_action_male'
+  | 'free_youth_male'
+  | 'free_doc_male'
+  | 'free_horror_male'
+  | 'free_drama_female'
+  | 'free_bright_female'
+  | 'free_story_female'
+  | 'free_anime_female'
+  | 'free_news_female'
   | 'kore'
   | 'aoede'
   | 'charon'
@@ -656,32 +666,189 @@ export interface VoiceOptionMeta {
   ttsEngineId: string;
   geminiVoice: string;
   orbGradient: string;
+  edgeRate?: string;
+  edgePitch?: string;
+  edgeFfmpegFilter?: string;
 }
 
 export const VOICE_OPTIONS: VoiceOptionMeta[] = [
   {
     id: 'male',
-    nameEn: 'Thiha · Male (Burmese)',
-    nameMy: 'Thiha · Male (Burmese အခမဲ့ & Pro)',
+    nameEn: 'Thiha · Male (Natural Free)',
+    nameMy: 'သီဟ (Thiha) · အမျိုးသား (သဘာဝအသံ · Free)',
     tone: 'Natural Narrator',
     genderLabel: 'Male',
     tier: 'free',
     creditPerMin: 1,
     ttsEngineId: 'my-MM-ThihaNeural',
     geminiVoice: 'Orus',
-    orbGradient: 'radial-gradient(circle at center, #1D4ED8 0%, #2563EB 40%, #60A5FA 75%, #EFF6FF 100%)'
+    orbGradient: 'radial-gradient(circle at center, #1D4ED8 0%, #2563EB 40%, #60A5FA 75%, #EFF6FF 100%)',
+    edgeRate: '+7%',
+    edgePitch: '+0Hz'
   },
   {
     id: 'female',
-    nameEn: 'Nilar · Female (Burmese)',
-    nameMy: 'Nilar · Female (Burmese အခမဲ့ & Pro)',
+    nameEn: 'Nilar · Female (Smooth Free)',
+    nameMy: 'နီလာ (Nilar) · အမျိုးသမီး (ချောမွေ့အသံ · Free)',
     tone: 'Natural Smooth',
     genderLabel: 'Female',
     tier: 'free',
     creditPerMin: 1,
     ttsEngineId: 'my-MM-NilarNeural',
     geminiVoice: 'Aoede',
-    orbGradient: 'radial-gradient(circle at center, #BE185D 0%, #DB2777 40%, #F472B6 75%, #FCE7F3 100%)'
+    orbGradient: 'radial-gradient(circle at center, #BE185D 0%, #DB2777 40%, #F472B6 75%, #FCE7F3 100%)',
+    edgeRate: '+7%',
+    edgePitch: '+0Hz'
+  },
+  {
+    id: 'free_cinema_male',
+    nameEn: 'Min Khant · Male (Deep Cinema Free)',
+    nameMy: 'မင်းခန့် · အမျိုးသား (ရုပ်ရှင်အသံနက် · Free)',
+    tone: 'Deep Cinematic',
+    genderLabel: 'Male',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-ThihaNeural',
+    geminiVoice: 'Charon',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #6366f1, #1e1b4b)',
+    edgeRate: '+5%',
+    edgePitch: '-12Hz',
+    edgeFfmpegFilter: 'asetrate=24000*0.92,aresample=24000,atempo=1.0870,bass=g=3.5:f=140'
+  },
+  {
+    id: 'free_action_male',
+    nameEn: 'Zayar · Male (Fast Action Free)',
+    nameMy: 'ဇေယျာ · အမျိုးသား (အက်ရှင်သွက်လက် · Free)',
+    tone: 'Fast & Punchy',
+    genderLabel: 'Male',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-ThihaNeural',
+    geminiVoice: 'Fenrir',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #f97316, #9a3412)',
+    edgeRate: '+14%',
+    edgePitch: '-4Hz',
+    edgeFfmpegFilter: 'equalizer=f=200:t=q:w=1.2:g=2.5,equalizer=f=2800:t=q:w=1.4:g=2.5'
+  },
+  {
+    id: 'free_youth_male',
+    nameEn: 'Htet Paing · Male (Gen-Z Viral Free)',
+    nameMy: 'ထက်ပိုင် · အမျိုးသား (လူငယ်သွက်လက် · Free)',
+    tone: 'Upbeat & Viral',
+    genderLabel: 'Male',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-ThihaNeural',
+    geminiVoice: 'Puck',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #10b981, #065f46)',
+    edgeRate: '+12%',
+    edgePitch: '+10Hz',
+    edgeFfmpegFilter: 'asetrate=24000*1.05,aresample=24000,atempo=0.9524,treble=g=2'
+  },
+  {
+    id: 'free_doc_male',
+    nameEn: 'Kyaw Zin · Male (Documentary Calm Free)',
+    nameMy: 'ကျော်ဇင် · အမျိုးသား (မှတ်တမ်းတည်ငြိမ် · Free)',
+    tone: 'Calm & Mature',
+    genderLabel: 'Male',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-ThihaNeural',
+    geminiVoice: 'Orus',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #0ea5e9, #0c4a6e)',
+    edgeRate: '+2%',
+    edgePitch: '-7Hz',
+    edgeFfmpegFilter: 'asetrate=24000*0.95,aresample=24000,atempo=1.0526,bass=g=2.5:f=160'
+  },
+  {
+    id: 'free_horror_male',
+    nameEn: 'Aung Thu · Male (Mystery & Horror Free)',
+    nameMy: 'အောင်သူ · အမျိုးသား (ထိတ်လန့်လျှို့ဝှက် · Free)',
+    tone: 'Dark & Suspense',
+    genderLabel: 'Male',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-ThihaNeural',
+    geminiVoice: 'Charon',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #ef4444, #450a0a)',
+    edgeRate: '-3%',
+    edgePitch: '-16Hz',
+    edgeFfmpegFilter: 'asetrate=24000*0.89,aresample=24000,atempo=1.1236,bass=g=4:f=120,lowpass=f=4800'
+  },
+  {
+    id: 'free_drama_female',
+    nameEn: 'May Myat · Female (Emotional Drama Free)',
+    nameMy: 'မေမြတ် · အမျိုးသမီး (ဒရာမာခံစားချက် · Free)',
+    tone: 'Emotional & Soft',
+    genderLabel: 'Female',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-NilarNeural',
+    geminiVoice: 'Leda',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #f43f5e, #881337)',
+    edgeRate: '+4%',
+    edgePitch: '-4Hz',
+    edgeFfmpegFilter: 'asetrate=24000*0.97,aresample=24000,atempo=1.0309,equalizer=f=320:t=q:w=1.3:g=2'
+  },
+  {
+    id: 'free_bright_female',
+    nameEn: 'Su Myat · Female (Bright Gen-Z Free)',
+    nameMy: 'စုမြတ် · အမျိုးသမီး (တက်ကြွလူငယ် · Free)',
+    tone: 'Bright & Lively',
+    genderLabel: 'Female',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-NilarNeural',
+    geminiVoice: 'Aoede',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #f59e0b, #92400e)',
+    edgeRate: '+12%',
+    edgePitch: '+11Hz',
+    edgeFfmpegFilter: 'asetrate=24000*1.05,aresample=24000,atempo=0.9524,treble=g=2.5'
+  },
+  {
+    id: 'free_story_female',
+    nameEn: 'Khin Wai · Female (Warm Storyteller Free)',
+    nameMy: 'ခင်ဝေ · အမျိုးသမီး (ပုံပြင်နွေးထွေး · Free)',
+    tone: 'Warm Storytelling',
+    genderLabel: 'Female',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-NilarNeural',
+    geminiVoice: 'Zephyr',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #a855f7, #581c87)',
+    edgeRate: '+2%',
+    edgePitch: '-8Hz',
+    edgeFfmpegFilter: 'asetrate=24000*0.94,aresample=24000,atempo=1.0638,bass=g=2:f=180'
+  },
+  {
+    id: 'free_anime_female',
+    nameEn: 'Yoon Mie · Female (Cute Anime Free)',
+    nameMy: 'ယွန်းမီ · အမျိုးသမီး (ချစ်စရာ Anime · Free)',
+    tone: 'Cute & Energetic',
+    genderLabel: 'Female',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-NilarNeural',
+    geminiVoice: 'Leda',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #ec4899, #831843)',
+    edgeRate: '+11%',
+    edgePitch: '+16Hz',
+    edgeFfmpegFilter: 'asetrate=24000*1.08,aresample=24000,atempo=0.9259,equalizer=f=3000:t=q:w=1.4:g=2.5'
+  },
+  {
+    id: 'free_news_female',
+    nameEn: 'Hnin Ei · Female (Crisp News Free)',
+    nameMy: 'နှင်းအိ · အမျိုးသမီး (သတင်းပြတ်သား · Free)',
+    tone: 'Crisp & Clear',
+    genderLabel: 'Female',
+    tier: 'free',
+    creditPerMin: 1,
+    ttsEngineId: 'my-MM-NilarNeural',
+    geminiVoice: 'Aoede',
+    orbGradient: 'radial-gradient(circle at 30% 30%, #14b8a6, #115e59)',
+    edgeRate: '+14%',
+    edgePitch: '+3Hz',
+    edgeFfmpegFilter: 'equalizer=f=2600:t=q:w=1.3:g=2.5'
   },
   {
     id: 'kore',
@@ -783,7 +950,8 @@ export const VOICE_OPTIONS: VoiceOptionMeta[] = [
 
 export function isVoiceAllowedInMode(voiceId: VoiceGender, isFreeTier: boolean): boolean {
   if (!isFreeTier) return true; // Credit Mode unlocks all voices
-  return voiceId === 'male' || voiceId === 'female'; // Free Mode allows only Thiha Male & Nilar Female
+  const meta = VOICE_OPTIONS.find((v) => v.id === voiceId);
+  return meta?.tier === 'free'; // Free Mode unlocks all Free No-API-Key Edge Neural voices
 }
 
 /**
@@ -804,8 +972,9 @@ export function getVoicePreviewSampleText(
     if (voiceId === 'female') {
       return 'မင်္ဂလာပါ၊ ကျွန်မကတော့ နီလာ အသံ ဖြစ်ပါတယ်။';
     }
+    const myShortName = voiceMeta.nameMy.split('·')[0].replace(/\(.*?\)/g, '').trim() || shortName;
     const pronoun = voiceMeta.genderLabel === 'Female' ? 'ကျွန်မကတော့' : 'ကျွန်တော်ကတော့';
-    return `မင်္ဂလာပါ၊ ${pronoun} ${shortName} အသံ ဖြစ်ပါတယ်။`;
+    return `မင်္ဂလာပါ၊ ${pronoun} ${myShortName} အသံ ဖြစ်ပါတယ်။`;
   }
   if (targetLanguage === 'th') {
     return `สวัสดีครับ นี่คือเสียงของ ${shortName}`;

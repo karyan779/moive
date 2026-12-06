@@ -75,6 +75,11 @@ export interface KeyPoolExecutionOptions {
    * because @google/genai >= 3.5 defaults to 'v1').
    */
   apiVersion?: string;
+  /**
+   * Optional model identifier used to track per-model in-memory quota cooldowns (e.g. Gemini TTS 10/day
+   * Free Tier cap) without marking the underlying API key as globally cooled-down for text/video models.
+   */
+  modelName?: string;
   nowMs?: () => number;
   onRotate?: (info: {
     failedLabel: string;
@@ -83,6 +88,38 @@ export interface KeyPoolExecutionOptions {
     nextLabel: string | null;
     cooldownMs: number;
   }) => void;
+}
+
+const perModelKeyQuotaCooldownUntil = new Map<string, number>();
+
+export function clearPerModelKeyQuotaCooldowns(): void {
+  perModelKeyQuotaCooldownUntil.clear();
+}
+
+export function isKeyCoolingDownForModel(
+  modelName: string | undefined,
+  keyId: string,
+  nowMs = Date.now()
+): boolean {
+  if (!modelName) return false;
+  const k = `${modelName}::${keyId}`;
+  const until = perModelKeyQuotaCooldownUntil.get(k);
+  if (!until) return false;
+  if (until <= nowMs) {
+    perModelKeyQuotaCooldownUntil.delete(k);
+    return false;
+  }
+  return true;
+}
+
+export function markKeyCooldownForModel(
+  modelName: string | undefined,
+  keyId: string,
+  cooldownMs: number,
+  nowMs = Date.now()
+): void {
+  if (!modelName || cooldownMs <= 0) return;
+  perModelKeyQuotaCooldownUntil.set(`${modelName}::${keyId}`, nowMs + cooldownMs);
 }
 
 export function parseGeminiApiKeyList(raw?: string | string[]): string[] {
@@ -429,10 +466,24 @@ export async function executeOriginalRecapWithGeminiKeyPool<T>(
     );
   }
 
-  const maxAttempts = Math.min(Math.max(1, totalKeyCount), 24);
+  const maxAttempts = Math.min(Math.max(1, totalKeyCount), 200);
   const maxTransientRetriesPerKey = Math.max(0, options?.maxTransientRetriesPerKey ?? 2);
   const baseTransientDelayMs = Math.max(0, options?.transientRetryDelayMs ?? 1500);
   const triedIds = new Set<string>();
+  const modelCooldownKey = options?.skipPoolCooldownOnQuota ? options?.modelName : undefined;
+  if (modelCooldownKey) {
+    const checkNow = getNow();
+    for (const k of initialState.keys) {
+      if (isKeyCoolingDownForModel(modelCooldownKey, k.id, checkNow)) {
+        triedIds.add(k.id);
+      }
+    }
+    for (const uk of transientUserKeys) {
+      if (isKeyCoolingDownForModel(modelCooldownKey, uk.id, checkNow)) {
+        triedIds.add(uk.id);
+      }
+    }
+  }
   let lastError: unknown = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -498,6 +549,12 @@ export async function executeOriginalRecapWithGeminiKeyPool<T>(
             );
             latest.totalFailovers = (latest.totalFailovers || 0) + 1;
             saveOriginalRecapGeminiPoolState(latest, poolFile);
+          } else if (modelCooldownKey && !errInfo.isInvalidKey) {
+            // Isolate per-model quota exhaustion (e.g. Gemini TTS 10/day Free Tier cap) in memory
+            // so subsequent sentences skip already-exhausted TTS keys immediately without poisoning
+            // the key for Stage 1-7 text/video analysis!
+            const modelRestMs = Math.min(errInfo.cooldownMs || 90_000, 15 * 60_000);
+            markKeyCooldownForModel(modelCooldownKey, selected.id, modelRestMs, failNowMs);
           }
 
           const nextPreview = pickNextOriginalRecapGeminiKey(

@@ -1958,8 +1958,8 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                       </span>
                       <span className="text-[10px] text-stone-500 dark:text-slate-400 tabular-nums">
                         {uiLang === 'my'
-                          ? `ယနေ့ကျန်: ${freeRemaining}/${freeLimit} ပုဒ် · Thiha / Nilar အသံ ၂ မျိုး`
-                          : `Left today: ${freeRemaining}/${freeLimit} · Thiha & Nilar TTS`}
+                          ? `ယနေ့ကျန်: ${freeRemaining}/${freeLimit} ပုဒ် · Free အသံ ${freeVoices.length} မျိုး (API Key မလို)`
+                          : `Left today: ${freeRemaining}/${freeLimit} · ${freeVoices.length} Free Voices (No Key)`}
                       </span>
                     </div>
                   ) : (
@@ -4848,11 +4848,11 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                 <p className="text-[11px] text-stone-500 dark:text-slate-400">
                   {isFreeTier
                     ? uiLang === 'my'
-                      ? 'Free Mode · Thiha / Nilar (၂ မျိုး)'
-                      : 'Free Mode · 2 Voices'
+                      ? `Free Mode · API Key မလိုသော အသံ (${freeVoices.length} မျိုး)`
+                      : `Free Mode · ${freeVoices.length} Free Voices (No API Key)`
                     : uiLang === 'my'
-                      ? 'Credit Mode · အသံအစုံ ၁၀ မျိုး (1 Cr/min)'
-                      : 'Credit Mode · All 10 Voices (1 Cr/min)'}
+                      ? `Credit Mode · အသံအစုံ ${VOICE_OPTIONS.length} မျိုး (1 Cr/min)`
+                      : `Credit Mode · All ${VOICE_OPTIONS.length} Voices (1 Cr/min)`}
                 </p>
               </div>
               <button
@@ -4866,11 +4866,15 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
             </div>
 
             <div className="flex-1 space-y-4 overflow-y-auto px-3 py-3">
-              {/* Group 1: Standard Burmese Neural */}
+              {/* Group 1: Free No-API-Key Neural Voices */}
               <div>
                 <div className="flex items-center justify-between px-2 pb-1.5 text-[10px] font-semibold tracking-wider text-stone-400 uppercase">
-                  <span>Standard Burmese Neural</span>
-                  <span>1 Cr/min</span>
+                  <span>
+                    {uiLang === 'my'
+                      ? `Free Neural Voices · API Key မလို (${freeVoices.length} မျိုး)`
+                      : `Free Neural Voices · No API Key (${freeVoices.length})`}
+                  </span>
+                  <span>{isFreeTier ? 'Free' : '1 Cr/min'}</span>
                 </div>
                 <div className="space-y-1">
                   {freeVoices.map((v) => {

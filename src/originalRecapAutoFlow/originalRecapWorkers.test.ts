@@ -26,7 +26,9 @@ import {
   PRO_DIRECTOR_ADMIN_POOL_EMAIL,
   isProDirectorAdminPoolEmail,
   isModelFallbackEligibleError,
-  executeOriginalRecapWithGeminiKeyPool
+  executeOriginalRecapWithGeminiKeyPool,
+  clearPerModelKeyQuotaCooldowns,
+  isKeyCoolingDownForModel
 } from './geminiKeyPoolRotator';
 import {
   resolveSentenceBounds,
@@ -2735,6 +2737,112 @@ test('Gemini TTS empty-audio resilience: model fallback eligibility, text saniti
     }),
     { base64Audio: null, finishReason: 'SAFETY' }
   );
+});
+
+test('Admin key rotator isolates TTS 10/day quota per-model without poisoning text keys and rotates past 24 keys', async () => {
+  clearPerModelKeyQuotaCooldowns();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tts_quota_iso_test_'));
+  const poolFile = path.join(tmpDir, 'pool.json');
+
+  const keys = Array.from({ length: 30 }, (_, idx) => ({
+    id: `admin_key_${idx + 1}`,
+    provider: 'gemini' as const,
+    label: `Admin Key #${idx + 1}`,
+    apiKey: `AIzaSyAdminRotateKeyTest_${String(idx + 1).padStart(4, '0')}`,
+    maskedKey: `AIza...${String(idx + 1).padStart(4, '0')}`,
+    enabled: true,
+    status: 'healthy' as const,
+    cooldownUntil: 0,
+    usageCount: 0,
+    dailyUsageCount: 0,
+    dailyDateKey: '2026-12-06',
+    failoverCount: 0,
+    addedAt: Date.now()
+  }));
+  fs.writeFileSync(
+    poolFile,
+    JSON.stringify({ keys, geminiCursor: 0, groqCursor: 0, totalFailovers: 0 }),
+    'utf8'
+  );
+
+  try {
+    // 1. Keys #1..#27 hit Gemini TTS 10/day Free Tier quota; rotator must reach key #28 (>24)
+    const triedForTts1: string[] = [];
+    const res1 = await executeOriginalRecapWithGeminiKeyPool(
+      async (_ai, keyRec) => {
+        triedForTts1.push(keyRec.id);
+        if (keyRec.id !== 'admin_key_28') {
+          throw new Error(
+            '429 RESOURCE_EXHAUSTED: Generate content requests per day limit exceeded on Free Tier. model: gemini-2.5-flash-tts, quotaValue: 10'
+          );
+        }
+        return keyRec.id;
+      },
+      {
+        poolFilePath: poolFile,
+        allowAdminPool: true,
+        skipPoolCooldownOnQuota: true,
+        modelName: 'gemini-2.5-flash-preview-tts',
+        maxTransientRetriesPerKey: 0
+      }
+    );
+    assert.equal(res1.result, 'admin_key_28');
+    assert.ok(triedForTts1.length > 24, `Expected rotation past 24 keys, got ${triedForTts1.length}`);
+    const exhaustedIds = new Set(triedForTts1.slice(0, -1));
+    assert.equal(isKeyCoolingDownForModel('gemini-2.5-flash-preview-tts', 'admin_key_1'), true);
+
+    // 2. Subsequent TTS call for the same TTS model skips all exhausted keys immediately
+    const triedForTts2: string[] = [];
+    const res2 = await executeOriginalRecapWithGeminiKeyPool(
+      async (_ai, keyRec) => {
+        triedForTts2.push(keyRec.id);
+        return keyRec.id;
+      },
+      {
+        poolFilePath: poolFile,
+        allowAdminPool: true,
+        skipPoolCooldownOnQuota: true,
+        modelName: 'gemini-2.5-flash-preview-tts',
+        maxTransientRetriesPerKey: 0
+      }
+    );
+    assert.equal(triedForTts2.length, 1);
+    assert.equal(exhaustedIds.has(res2.result), false);
+
+    // 3. Admin Pool JSON still keeps admin_key_1 healthy for Stage 1-7 text/video models!
+    const savedPool = JSON.parse(fs.readFileSync(poolFile, 'utf8'));
+    const key1Saved = savedPool.keys.find((k: { id: string }) => k.id === 'admin_key_1');
+    assert.equal(key1Saved.status, 'healthy');
+    assert.equal(isKeyCoolingDownForModel('gemini-4-hydrogen', 'admin_key_1'), false);
+  } finally {
+    clearPerModelKeyQuotaCooldowns();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('All 12 Free No-API-Key voices route to EDGE_TTS in validateVoiceConfigForWorker with gender-matched Edge voices', () => {
+  const freeIds = [
+    'male',
+    'female',
+    'free_cinema_male',
+    'free_action_male',
+    'free_youth_male',
+    'free_doc_male',
+    'free_horror_male',
+    'free_drama_female',
+    'free_bright_female',
+    'free_story_female',
+    'free_anime_female',
+    'free_news_female'
+  ];
+  for (const id of freeIds) {
+    const res = validateVoiceConfigForWorker({ voiceId: id }, 'Burmese');
+    assert.equal(res.ttsEngine, 'EDGE_TTS', `Expected ${id} to route to EDGE_TTS`);
+    assert.ok(
+      res.voiceName === 'my-MM-ThihaNeural' || res.voiceName === 'my-MM-NilarNeural',
+      `Unexpected Edge voiceName for ${id}: ${res.voiceName}`
+    );
+  }
 });
 
 

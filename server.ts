@@ -357,7 +357,9 @@ function getEdgeDrmTokens(): { token: string; muid: string } {
 }
 
 function getEdgeNeuralVoiceName(targetLanguage: TargetLanguageCode, voiceGender: VoiceGender): string {
+  const voiceMeta = VOICE_OPTIONS.find((v) => v.id === voiceGender);
   const isFemale =
+    voiceMeta?.genderLabel === 'Female' ||
     voiceGender === 'female' ||
     voiceGender === 'aoede' ||
     voiceGender === 'leda' ||
@@ -399,6 +401,56 @@ interface VoiceCharacterProfile {
 const VOICE_CHARACTER_PROFILES: Record<VoiceGender, VoiceCharacterProfile> = {
   male: { pitch: '+0Hz', rate: '+7%' },
   female: { pitch: '+0Hz', rate: '+7%' },
+  free_cinema_male: {
+    pitch: '-12Hz',
+    rate: '+5%',
+    ffmpegFilter: 'asetrate=24000*0.92,aresample=24000,atempo=1.0870,bass=g=3.5:f=140'
+  },
+  free_action_male: {
+    pitch: '-4Hz',
+    rate: '+14%',
+    ffmpegFilter: 'equalizer=f=200:t=q:w=1.2:g=2.5,equalizer=f=2800:t=q:w=1.4:g=2.5'
+  },
+  free_youth_male: {
+    pitch: '+10Hz',
+    rate: '+12%',
+    ffmpegFilter: 'asetrate=24000*1.05,aresample=24000,atempo=0.9524,treble=g=2'
+  },
+  free_doc_male: {
+    pitch: '-7Hz',
+    rate: '+2%',
+    ffmpegFilter: 'asetrate=24000*0.95,aresample=24000,atempo=1.0526,bass=g=2.5:f=160'
+  },
+  free_horror_male: {
+    pitch: '-16Hz',
+    rate: '-3%',
+    ffmpegFilter: 'asetrate=24000*0.89,aresample=24000,atempo=1.1236,bass=g=4:f=120,lowpass=f=4800'
+  },
+  free_drama_female: {
+    pitch: '-4Hz',
+    rate: '+4%',
+    ffmpegFilter: 'asetrate=24000*0.97,aresample=24000,atempo=1.0309,equalizer=f=320:t=q:w=1.3:g=2'
+  },
+  free_bright_female: {
+    pitch: '+11Hz',
+    rate: '+12%',
+    ffmpegFilter: 'asetrate=24000*1.05,aresample=24000,atempo=0.9524,treble=g=2.5'
+  },
+  free_story_female: {
+    pitch: '-8Hz',
+    rate: '+2%',
+    ffmpegFilter: 'asetrate=24000*0.94,aresample=24000,atempo=1.0638,bass=g=2:f=180'
+  },
+  free_anime_female: {
+    pitch: '+16Hz',
+    rate: '+11%',
+    ffmpegFilter: 'asetrate=24000*1.08,aresample=24000,atempo=0.9259,equalizer=f=3000:t=q:w=1.4:g=2.5'
+  },
+  free_news_female: {
+    pitch: '+3Hz',
+    rate: '+14%',
+    ffmpegFilter: 'equalizer=f=2600:t=q:w=1.3:g=2.5'
+  },
   kore: {
     pitch: '-4Hz',
     rate: '+7%',
@@ -13192,8 +13244,8 @@ Strict Video-Scan & Title Rules:
     '/api/original-recap',
     createOriginalRecapRouter({
       resolveAuthenticatedUser: (req) => resolveAuthenticatedUser(req),
-      synthesizeEdgeNeuralMp3: (text, edgeVoiceName) =>
-        synthesizeEdgeNeuralMp3(text, edgeVoiceName, '+8%', '+0Hz'),
+      synthesizeEdgeNeuralMp3: (text, edgeVoiceName, rateStr, pitchStr) =>
+        synthesizeEdgeNeuralMp3(text, edgeVoiceName, rateStr || '+8%', pitchStr || '+0Hz'),
       downloadR2VideoToLocal: async (r2ObjectKey, destPath) => {
         const cfg = loadR2Config();
         if (!cfg) return false;

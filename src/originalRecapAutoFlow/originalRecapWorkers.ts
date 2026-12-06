@@ -248,7 +248,12 @@ export interface RunOriginalRecapWorkersInput {
   workerConfig?: Partial<WorkerConfig>;
   providerDeviceLimits?: ProviderDeviceLimits;
   sceneMatchStrategy?: 'sequential' | 'batched';
-  synthesizeEdgeNeuralMp3?: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+  synthesizeEdgeNeuralMp3?: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
   onProgress?: (snapshot: WorkerProgressSnapshot) => void;
   onStagesProgress?: (stages: FlowStageStatus[], logMessage?: string) => void;
   adapters?: OriginalRecapWorkerAdapters;
@@ -299,13 +304,12 @@ const KNOWN_EDGE_VOICE_IDS = new Set([
   'thiha',
   'nilar',
   'my-mm-thihaneural',
-  'my-mm-nilarneural'
+  'my-mm-nilarneural',
+  ...PRO_DIRECTOR_VOICE_OPTIONS.filter((v) => v.tier === 'free').map((v) => v.id.toLowerCase())
 ]);
 
 const KNOWN_GEMINI_VOICE_IDS = new Set(
-  PRO_DIRECTOR_VOICE_OPTIONS.filter((v) => v.id !== 'male' && v.id !== 'female').map((v) =>
-    v.id.toLowerCase()
-  )
+  PRO_DIRECTOR_VOICE_OPTIONS.filter((v) => v.tier !== 'free').map((v) => v.id.toLowerCase())
 );
 
 function isEdgeNeuralPattern(voiceId: string): boolean {

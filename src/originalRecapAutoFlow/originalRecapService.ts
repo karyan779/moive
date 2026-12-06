@@ -293,7 +293,12 @@ export interface OriginalRecapRuntimeOptions {
   userGeminiApiKey?: string;
   allowAdminPool?: boolean;
   aiModel?: string;
-  synthesizeEdgeNeuralMp3?: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+  synthesizeEdgeNeuralMp3?: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
   onProgress?: (stages: FlowStageStatus[], logMessage?: string) => void;
   adapters?: OriginalRecapAdapters;
 }
@@ -578,6 +583,7 @@ async function executeAcrossModelChain<T>(params: {
   userGeminiApiKeys?: string[];
   allowAdminPool?: boolean;
   apiVersion?: string;
+  skipPoolCooldownOnQuota?: boolean;
   invokeForModel: (ai: GoogleGenAI, model: string) => Promise<T>;
 }): Promise<T> {
   const models = params.modelChain.length > 0 ? params.modelChain : resolveOriginalRecapModelChain();
@@ -593,7 +599,8 @@ async function executeAcrossModelChain<T>(params: {
           userGeminiApiKeys: params.userGeminiApiKeys,
           allowAdminPool: params.allowAdminPool,
           apiVersion: params.apiVersion,
-          skipPoolCooldownOnQuota: hasNextModel,
+          modelName: model,
+          skipPoolCooldownOnQuota: params.skipPoolCooldownOnQuota ?? hasNextModel,
           fastFallbackOnTransientOverload: hasNextModel,
           maxTransientRetriesPerKey: hasNextModel ? 0 : 2
         }
@@ -707,14 +714,32 @@ function pcm16ToWav(pcmBuffer: Buffer, sampleRate = 24000, channels = 1): Buffer
 async function synthesizeEdgeNeuralToWav(params: {
   text: string;
   edgeVoiceName: string;
+  edgeRate?: string;
+  edgePitch?: string;
+  edgeFfmpegFilter?: string;
   destWavPath: string;
-  synthesizeEdgeNeuralMp3: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+  synthesizeEdgeNeuralMp3: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
 }): Promise<{ wavPath: string; durationSec: number } | null> {
-  const mp3Buf = await params.synthesizeEdgeNeuralMp3(params.text, params.edgeVoiceName);
+  const mp3Buf = await params.synthesizeEdgeNeuralMp3(
+    params.text,
+    params.edgeVoiceName,
+    params.edgeRate,
+    params.edgePitch
+  );
   if (!mp3Buf || mp3Buf.length <= 256) return null;
 
   const tmpMp3Path = `${params.destWavPath}.edge.mp3`;
   fs.writeFileSync(tmpMp3Path, mp3Buf);
+  const baseTrimFilter =
+    'silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse';
+  const fullAf = params.edgeFfmpegFilter
+    ? `${baseTrimFilter},${params.edgeFfmpegFilter}`
+    : baseTrimFilter;
   try {
     await execFileAsync(
       'ffmpeg',
@@ -723,7 +748,7 @@ async function synthesizeEdgeNeuralToWav(params: {
         '-i',
         tmpMp3Path,
         '-af',
-        'silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse',
+        fullAf,
         '-ar',
         '44100',
         '-ac',
@@ -764,12 +789,17 @@ async function defaultSynthesizeSentenceVoiceover(params: {
   destWavPath: string;
   userGeminiApiKeys?: string[];
   allowAdminPool?: boolean;
-  synthesizeEdgeNeuralMp3?: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+  synthesizeEdgeNeuralMp3?: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
 }): Promise<{ wavPath: string; durationSec: number }> {
   const voiceSpec = resolveOriginalRecapVoiceSpec(params.voiceId, params.targetLanguage);
 
-  // If Thiha (male) or Nilar (female) Edge Neural voice is selected and server callback is provided,
-  // synthesize via Microsoft Edge Neural TTS (same engine as earlier Recap Studio) with automatic Gemini fallback.
+  // If any Free No-API-Key Edge Neural voice is selected and server callback is provided,
+  // synthesize via Microsoft Edge Neural TTS with voice-specific prosody & vocal shaping.
   if (
     voiceSpec.engine === 'edge-neural' &&
     voiceSpec.edgeVoiceName &&
@@ -779,6 +809,9 @@ async function defaultSynthesizeSentenceVoiceover(params: {
       const edgeRes = await synthesizeEdgeNeuralToWav({
         text: params.text,
         edgeVoiceName: voiceSpec.edgeVoiceName,
+        edgeRate: voiceSpec.edgeRate,
+        edgePitch: voiceSpec.edgePitch,
+        edgeFfmpegFilter: voiceSpec.edgeFfmpegFilter,
         destWavPath: params.destWavPath,
         synthesizeEdgeNeuralMp3: params.synthesizeEdgeNeuralMp3
       });
@@ -810,6 +843,7 @@ async function defaultSynthesizeSentenceVoiceover(params: {
       userGeminiApiKeys: params.userGeminiApiKeys,
       allowAdminPool: params.allowAdminPool,
       apiVersion: 'v1beta',
+      skipPoolCooldownOnQuota: true,
       invokeForModel: async (ai, model) => {
         const callTts = (textToSpeak: string, includeSpeechMetadata: boolean) => {
           const part = includeSpeechMetadata
@@ -888,24 +922,36 @@ async function defaultSynthesizeSentenceVoiceover(params: {
     geminiTtsError = err;
   }
 
-  // Final safety net: if ALL Gemini TTS models refused/returned empty audio on a single sentence
-  // (e.g. dramatic line hitting a strict empty candidate), synthesize that sentence via Edge Neural
-  // TTS (gender-matched) instead of failing the entire multi-sentence recap job!
+  // Final safety net: if ALL Gemini TTS models/keys returned empty audio OR exhausted their
+  // Free Tier TTS daily quota (e.g. 10 requests/day on gemini-2.5-flash-tts), synthesize the
+  // sentence via unlimited gender-matched Edge Neural TTS instead of crashing the whole job!
   if (!base64Audio) {
     const errMsg = geminiTtsError instanceof Error ? geminiTtsError.message : String(geminiTtsError || '');
-    const isEmptyAudioFailure =
-      !geminiTtsError ||
-      errMsg.toLowerCase().includes('no audio data') ||
-      errMsg.toLowerCase().includes('invalid or zero duration');
+    const errLower = errMsg.toLowerCase();
+    const isInvalidOrMissingKey =
+      errLower.includes('api_key_invalid') ||
+      errLower.includes('invalid api key') ||
+      errLower.includes('no enabled gemini api keys') ||
+      errLower.includes('ကိုယ်ပိုင် gemini api key');
+    const isFallbackableTtsFailure =
+      !isInvalidOrMissingKey &&
+      (!geminiTtsError ||
+        errLower.includes('no audio data') ||
+        errLower.includes('invalid or zero duration') ||
+        errLower.includes('quota') ||
+        errLower.includes('resource_exhausted') ||
+        errLower.includes('requests per day') ||
+        errLower.includes('rate limit') ||
+        errLower.includes('429'));
 
     if (
-      isEmptyAudioFailure &&
+      isFallbackableTtsFailure &&
       voiceSpec.edgeVoiceName &&
       typeof params.synthesizeEdgeNeuralMp3 === 'function'
     ) {
       try {
         console.warn(
-          `[DirectorFlow TTS] All Gemini TTS models returned empty audio for sentence; falling back to Edge Neural (${voiceSpec.edgeVoiceName}) so the job completes cleanly.`
+          `[DirectorFlow TTS] Gemini TTS unavailable/quota-exhausted across all models & keys; falling back to Edge Neural (${voiceSpec.edgeVoiceName}) so the job completes cleanly.`
         );
         const edgeFallback = await synthesizeEdgeNeuralToWav({
           text: sanitizeTextForTtsRetry(params.text),
@@ -987,7 +1033,12 @@ export async function synthesizeOriginalRecapTtsPreviewBuffer(params: {
   targetLanguage: string;
   userGeminiApiKey?: string;
   allowAdminPool?: boolean;
-  synthesizeEdgeNeuralMp3?: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+  synthesizeEdgeNeuralMp3?: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
 }): Promise<{ wavBuffer: Buffer; voiceEngine: string }> {
   if (!fs.existsSync(ORIGINAL_RECAP_WORK_DIR)) {
     fs.mkdirSync(ORIGINAL_RECAP_WORK_DIR, { recursive: true });
@@ -2356,7 +2407,12 @@ export function createDefaultOriginalRecapAdapters(options: {
   userGeminiApiKeys?: string[];
   allowAdminPool?: boolean;
   modelChain?: string[];
-  synthesizeEdgeNeuralMp3?: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+  synthesizeEdgeNeuralMp3?: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
 } = {}): Required<OriginalRecapAdapters> & {
   probeAudioDuration: (audioPath: string) => Promise<number>;
 } {

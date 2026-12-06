@@ -597,6 +597,9 @@ export interface OriginalRecapVoiceSpec {
   engine: 'edge-neural' | 'gemini-tts';
   voiceGender: VoiceGender;
   edgeVoiceName?: string;
+  edgeRate?: string;
+  edgePitch?: string;
+  edgeFfmpegFilter?: string;
   geminiVoiceName: string;
 }
 
@@ -656,6 +659,8 @@ export function resolveOriginalRecapVoiceSpec(
       engine: 'edge-neural',
       voiceGender: 'male',
       edgeVoiceName: resolveEdgeNeuralVoiceForLanguage(false, targetLanguage),
+      edgeRate: '+7%',
+      edgePitch: '+0Hz',
       geminiVoiceName: 'Orus'
     };
   }
@@ -664,7 +669,26 @@ export function resolveOriginalRecapVoiceSpec(
       engine: 'edge-neural',
       voiceGender: 'female',
       edgeVoiceName: resolveEdgeNeuralVoiceForLanguage(true, targetLanguage),
+      edgeRate: '+7%',
+      edgePitch: '+0Hz',
       geminiVoiceName: 'Aoede'
+    };
+  }
+  const freeVoiceOpt = VOICE_OPTIONS.find(
+    (v) => v.tier === 'free' && v.id.toLowerCase() === norm
+  );
+  if (freeVoiceOpt) {
+    return {
+      engine: 'edge-neural',
+      voiceGender: freeVoiceOpt.id,
+      edgeVoiceName: resolveEdgeNeuralVoiceForLanguage(
+        freeVoiceOpt.genderLabel === 'Female',
+        targetLanguage
+      ),
+      edgeRate: freeVoiceOpt.edgeRate || '+7%',
+      edgePitch: freeVoiceOpt.edgePitch || '+0Hz',
+      edgeFfmpegFilter: freeVoiceOpt.edgeFfmpegFilter,
+      geminiVoiceName: freeVoiceOpt.geminiVoice || 'Orus'
     };
   }
   const gem = GEMINI_VOICE_MAP[norm] || GEMINI_VOICE_MAP.kore;
@@ -676,6 +700,8 @@ export function resolveOriginalRecapVoiceSpec(
     engine: 'gemini-tts',
     voiceGender: gem.voiceGender,
     edgeVoiceName: resolveEdgeNeuralVoiceForLanguage(isFemaleFallback, targetLanguage),
+    edgeRate: '+7%',
+    edgePitch: '+0Hz',
     geminiVoiceName: gem.geminiVoiceName
   };
 }

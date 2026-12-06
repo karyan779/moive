@@ -179,10 +179,13 @@ test('calculateCreditCost computes flat 1 credit per 1:10 (70 seconds) across al
   assert.equal(calculateCreditCost(120, false, { voiceGender: 'male' }), 2);
   assert.equal(calculateCreditCost(300, false, { voiceGender: 'aoede' }), 5);
 
-  // Free Mode allows only Thiha (male) and Nilar (female); Credit Mode unlocks all 10 voices
-  assert.equal(VOICE_OPTIONS.length, 10);
-  assert.equal(isVoiceAllowedInMode('male', true), true);
-  assert.equal(isVoiceAllowedInMode('female', true), true);
+  // Free Mode unlocks all 12 Free No-API-Key Edge Neural voices; Credit Mode unlocks all 20 voices
+  assert.equal(VOICE_OPTIONS.length, 20);
+  const freeVoiceList = VOICE_OPTIONS.filter((v) => v.tier === 'free');
+  assert.equal(freeVoiceList.length, 12);
+  for (const fv of freeVoiceList) {
+    assert.equal(isVoiceAllowedInMode(fv.id, true), true, `Expected ${fv.id} allowed in Free Mode`);
+  }
   assert.equal(isVoiceAllowedInMode('kore', true), false);
   assert.equal(isVoiceAllowedInMode('kore', false), true);
   assert.equal(isVoiceAllowedInMode('zephyr', false), true);
