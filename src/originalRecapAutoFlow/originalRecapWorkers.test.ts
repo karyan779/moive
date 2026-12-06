@@ -19,9 +19,13 @@ import {
 import {
   runOriginalRecapWorkers,
   validateVoiceConfigForWorker,
-  createOriginalRecapWorkerController
+  createOriginalRecapWorkerController,
+  parseFfmpegProgressLine,
+  formatRenderClockMmSs,
+  runFfmpegWithProgress
 } from './originalRecapWorkers';
 import { createOriginalRecapRouter } from './originalRecapRouter';
+import { sliceGeminiBatchWavBySilence } from './originalRecapService';
 import {
   PRO_DIRECTOR_ADMIN_POOL_EMAIL,
   isProDirectorAdminPoolEmail,
@@ -43,6 +47,12 @@ import {
   isOriginalTargetLength,
   buildOriginalFullDurationPlan,
   buildOriginalClipTimingFilter,
+  buildStage3SpokenScriptRules,
+  stripExcessiveBurmesePoliteFillers,
+  sanitizeSpokenSentenceText,
+  batchSentencesForGeminiTts,
+  parseFfmpegSilenceIntervals,
+  computeBatchSentenceSplitPoints,
   buildOriginalContiguousSceneMatches,
   buildAudioMixFilterGraph,
   countVisualSubtitleChars,
@@ -2844,6 +2854,239 @@ test('All 12 Free No-API-Key voices route to EDGE_TTS in validateVoiceConfigForW
     );
   }
 });
+
+test('parseFfmpegProgressLine & formatRenderClockMmSs parse live FFmpeg stderr progress accurately', () => {
+  assert.equal(formatRenderClockMmSs(0), '0:00');
+  assert.equal(formatRenderClockMmSs(65), '1:05');
+  assert.equal(formatRenderClockMmSs(363.1), '6:03');
+
+  // Returns null for non-progress banners or N/A timestamps
+  assert.equal(parseFfmpegProgressLine('ffmpeg version 6.1 Copyright (c) 2000-2023', 360), null);
+  assert.equal(parseFfmpegProgressLine('frame= 0 fps=0.0 q=0.0 size= 0kB time=N/A bitrate=N/A', 360), null);
+
+  // Parses standard progress line with speed
+  const p1 = parseFfmpegProgressLine(
+    'frame= 4500 fps= 28 q=24.0 size= 15360kB time=00:03:01.50 bitrate= 692.1kbits/s speed=1.18x',
+    363.1
+  );
+  assert.ok(p1);
+  assert.equal(Math.round(p1.currentSec), 182);
+  assert.equal(p1.percent, 50);
+  assert.equal(p1.speed, '1.18x');
+
+  // When a stderr chunk contains multiple lines, uses the latest timestamp and caps at 99% until process exits
+  const p2 = parseFfmpegProgressLine(
+    'time=00:01:00.00 speed=0.90x\rframe= 9900 time=00:06:04.00 speed=1.05x',
+    363.1
+  );
+  assert.ok(p2);
+  assert.equal(p2.percent, 99);
+  assert.equal(p2.speed, '1.05x');
+});
+
+test('runFfmpegWithProgress streams live progress updates during real FFmpeg encode', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttak-ffmpeg-prog-'));
+  const outMp4 = path.join(tmpDir, 'out.mp4');
+  const seen: Array<{ percent: number; currentSec: number }> = [];
+  try {
+    await runFfmpegWithProgress(
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc=duration=2:size=160x90:rate=15',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-pix_fmt',
+        'yuv420p',
+        outMp4
+      ],
+      {
+        totalDurationSec: 2,
+        throttleMs: 100,
+        onProgress: (info) => {
+          seen.push({ percent: info.percent, currentSec: info.currentSec });
+        }
+      }
+    );
+    assert.equal(fs.existsSync(outMp4), true);
+    assert.ok(fs.statSync(outMp4).size > 0);
+    assert.ok(seen.length >= 1, `Expected at least 1 live progress event, got ${seen.length}`);
+    assert.ok(seen[seen.length - 1].currentSec > 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Burmese script prompt rules & sanitizer eliminate repetitive ခင်ဗျာ/ခဗျာ/ဗျာ fillers without harming real words', () => {
+  const rules = buildStage3SpokenScriptRules('Burmese');
+  assert.ok(rules.includes('ခင်ဗျာ'));
+  assert.ok(rules.includes('STRICT ANTI-FILLER RULE'));
+
+  assert.equal(
+    sanitizeSpokenSentenceText('သူရဲကောင်းက အခန်းထဲကို ဝင်လာပါတယ် ခင်ဗျာ။', 'Burmese'),
+    'သူရဲကောင်းက အခန်းထဲကို ဝင်လာပါတယ်။'
+  );
+  assert.equal(
+    sanitizeSpokenSentenceText('မင်းသားက ချက်ချင်း ထွက်ပြေးသွားတယ်ခဗျာ။', 'Burmese'),
+    'မင်းသားက ချက်ချင်း ထွက်ပြေးသွားတယ်။'
+  );
+  assert.equal(
+    sanitizeSpokenSentenceText('အဲဒီနောက် ကြီးမားတဲ့ ပြဿနာဖြစ်သွားပါတယ်ဗျာ။', 'Burmese'),
+    'အဲဒီနောက် ကြီးမားတဲ့ ပြဿနာဖြစ်သွားပါတယ်။'
+  );
+  // Preserve legitimate Burmese words like ကဗျာ (poem)
+  assert.equal(
+    stripExcessiveBurmesePoliteFillers('ဒီဇာတ်ကားက ကဗျာဆန်ပြီး လှပပါတယ်။'),
+    'ဒီဇာတ်ကားက ကဗျာဆန်ပြီး လှပပါတယ်။'
+  );
+});
+
+test('Gemini Pro TTS batching cuts 72 sentences to ~15 batches and slices real FFmpeg silence-valley WAV cleanly', async () => {
+  const sentences72 = Array.from({ length: 72 }, (_, i) => ({
+    index: i + 1,
+    text: `ဇာတ်ကွက်အမှတ် ${i + 1} မှာ သူရဲကောင်းက အခန်းထဲကို ဝင်လာပြီး သဲလွန်စတွေကို ရှာဖွေနေပါတယ်။`
+  }));
+  const batches = batchSentencesForGeminiTts(sentences72, 5, 360);
+  assert.ok(batches.length <= 20, `Expected <= 20 batches for 72 sentences, got ${batches.length}`);
+  assert.equal(
+    batches.reduce((sum, b) => sum + b.length, 0),
+    72
+  );
+
+  // Verify silence parser + splitter logic directly
+  const parsedSil = parseFfmpegSilenceIntervals(
+    '[silencedetect] silence_start: 1.40\n[silencedetect] silence_end: 1.90 | silence_duration: 0.50\n[silencedetect] silence_start: 3.30\n[silencedetect] silence_end: 3.80 | silence_duration: 0.50\n'
+  );
+  assert.equal(parsedSil.length, 2);
+  const splits = computeBatchSentenceSplitPoints(
+    ['ပထမဝါကျဖြစ်ပါတယ်။', 'ဒုတိယဝါကျဖြစ်ပါတယ်။', 'တတိယဝါကျဖြစ်ပါတယ်။'],
+    5.2,
+    parsedSil
+  );
+  assert.deepEqual(splits, [1.65, 3.55]);
+
+  // Ambiguous audio with zero inner silence must return null so caller falls back per-sentence safely
+  assert.equal(
+    computeBatchSentenceSplitPoints(['တစ်', 'နှစ်', 'သုံး'], 5.0, []),
+    null
+  );
+
+  // Real FFmpeg end-to-end test: synthesize 3 tones separated by 0.45s silence valleys and slice into 3 WAVs
+  const { execFileSync } = await import('node:child_process');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttak-gemini-batch-'));
+  const rawBatchWav = path.join(tmpDir, 'batch_raw.wav');
+  try {
+    execFileSync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2',
+      '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono:d=0.45',
+      '-f', 'lavfi', '-i', 'sine=frequency=520:duration=1.2',
+      '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono:d=0.45',
+      '-f', 'lavfi', '-i', 'sine=frequency=600:duration=1.2',
+      '-filter_complex', '[0:a][1:a][2:a][3:a][4:a]concat=n=5:v=0:a=1[aout]',
+      '-map', '[aout]',
+      '-ar', '24000',
+      '-ac', '1',
+      '-c:a', 'pcm_s16le',
+      rawBatchWav
+    ]);
+
+    const items = [1, 2, 3].map((idx) => ({
+      sentenceIndex: idx,
+      text: `ဝါကျအမှတ် ${idx} ကို သဘာဝကျကျ ပြောပြနေပါတယ်။`,
+      destWavPath: path.join(tmpDir, `sent_${idx}.wav`)
+    }));
+
+    const sliced = await sliceGeminiBatchWavBySilence({
+      rawBatchWavPath: rawBatchWav,
+      items,
+      applyRecapPace: true
+    });
+    assert.ok(sliced, 'Expected clean silence-valley split on 3-tone synthetic batch WAV');
+    assert.equal(sliced.length, 3);
+    for (const clip of sliced) {
+      assert.equal(fs.existsSync(clip.wavPath), true);
+      assert.ok(clip.durationSec > 0.7 && clip.durationSec < 1.8, `Unexpected clip duration ${clip.durationSec}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Gemini Pro TTS key rotator distinguishes short RPM burst vs daily RPD and recovers after short wait', async () => {
+  clearPerModelKeyQuotaCooldowns();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttak-rpm-wait-'));
+  const poolFile = path.join(tmpDir, 'admin_pool.json');
+  const now = Date.now();
+  fs.writeFileSync(
+    poolFile,
+    JSON.stringify({
+      keys: [
+        {
+          id: 'admin_rpm_1',
+          provider: 'gemini',
+          label: 'Admin Key #1',
+          apiKey: 'AIzaSyRpmTestKey0000000001',
+          maskedKey: 'AIza...0001',
+          enabled: true,
+          status: 'healthy',
+          cooldownUntil: 0,
+          usageCount: 0,
+          dailyUsageCount: 0,
+          dailyDateKey: '2026-12-06',
+          failoverCount: 0,
+          addedAt: now,
+          isEnvDefault: false
+        }
+      ],
+      geminiCursor: 0,
+      groqCursor: 0,
+      totalFailovers: 0
+    })
+  );
+
+  try {
+    let fakeClock = now;
+    let calls = 0;
+    let waitedMs = 0;
+    // First call hits a PerMinute (RPM) 429; key rotator marks short RPM cooldown (~22s) and with
+    // waitForShortRpmCooldownMs enabled recovers on the same Gemini Pro model instead of giving up.
+    const res = await executeOriginalRecapWithGeminiKeyPool(
+      async () => {
+        calls++;
+        if (calls === 1) {
+          throw new Error('429 Too Many Requests: GenerateRequestsPerMinutePerProjectPerModel exceeded');
+        }
+        return 'GEMINI_PRO_OK';
+      },
+      {
+        poolFilePath: poolFile,
+        allowAdminPool: true,
+        skipPoolCooldownOnQuota: true,
+        modelName: 'gemini-2.5-flash-preview-tts',
+        waitForShortRpmCooldownMs: 25_000,
+        maxTransientRetriesPerKey: 0,
+        nowMs: () => fakeClock,
+        sleepFn: async (ms) => {
+          waitedMs += ms;
+          fakeClock += ms;
+        }
+      }
+    );
+    assert.equal(res.result, 'GEMINI_PRO_OK');
+    assert.equal(calls, 2);
+    assert.ok(waitedMs >= 22_000 && waitedMs <= 25_000, `Expected ~22s RPM wait, got ${waitedMs}ms`);
+  } finally {
+    clearPerModelKeyQuotaCooldowns();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

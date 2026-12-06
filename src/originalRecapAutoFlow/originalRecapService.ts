@@ -51,6 +51,8 @@ import {
   resolveOriginalRecapVoiceSpec,
   sanitizeTextForTtsRetry,
   extractBase64AudioFromGeminiResponse,
+  parseFfmpegSilenceIntervals,
+  computeBatchSentenceSplitPoints,
   buildOriginalRecapVideoEditFilters,
   resolveSafeRenderOutputFps,
   resolveSafeWorkingDimensions,
@@ -202,6 +204,13 @@ sys.stdout.write(json.dumps(out))
 const GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 const GEMINI_TTS_FALLBACK_MODEL = 'gemini-3.8-flash-tts';
 const GEMINI_TTS_SECONDARY_FALLBACK_MODEL = 'gemini-2.5-flash-preview-tts';
+const GEMINI_TTS_PRO_FALLBACK_MODEL = 'gemini-2.5-pro-preview-tts';
+const GEMINI_TTS_MODEL_CHAIN = [
+  GEMINI_TTS_MODEL,
+  GEMINI_TTS_FALLBACK_MODEL,
+  GEMINI_TTS_SECONDARY_FALLBACK_MODEL,
+  GEMINI_TTS_PRO_FALLBACK_MODEL
+];
 const DEFAULT_AI_TIMEOUT_MS = 120_000;
 const VALID_PREBUILT_VOICES = new Set([
   'Kore',
@@ -260,6 +269,12 @@ export interface OriginalRecapAdapters {
     narrationTone: string;
     destWavPath: string;
   }) => Promise<{ wavPath: string; durationSec: number }>;
+  synthesizeGeminiSentenceBatch?: (params: {
+    items: Array<{ sentenceIndex: number; text: string; destWavPath: string }>;
+    voiceId: string;
+    targetLanguage: string;
+    narrationTone: string;
+  }) => Promise<Array<{ sentenceIndex: number; wavPath: string; durationSec: number }>>;
   applyTempoToAudio?: (
     inWavPath: string,
     outWavPath: string,
@@ -584,6 +599,7 @@ async function executeAcrossModelChain<T>(params: {
   allowAdminPool?: boolean;
   apiVersion?: string;
   skipPoolCooldownOnQuota?: boolean;
+  waitForShortRpmCooldownMs?: number;
   invokeForModel: (ai: GoogleGenAI, model: string) => Promise<T>;
 }): Promise<T> {
   const models = params.modelChain.length > 0 ? params.modelChain : resolveOriginalRecapModelChain();
@@ -601,6 +617,7 @@ async function executeAcrossModelChain<T>(params: {
           apiVersion: params.apiVersion,
           modelName: model,
           skipPoolCooldownOnQuota: params.skipPoolCooldownOnQuota ?? hasNextModel,
+          waitForShortRpmCooldownMs: params.waitForShortRpmCooldownMs,
           fastFallbackOnTransientOverload: hasNextModel,
           maxTransientRetriesPerKey: hasNextModel ? 0 : 2
         }
@@ -834,16 +851,13 @@ async function defaultSynthesizeSentenceVoiceover(params: {
   let geminiTtsError: unknown = null;
   try {
     base64Audio = await executeAcrossModelChain({
-      modelChain: [
-        GEMINI_TTS_MODEL,
-        GEMINI_TTS_FALLBACK_MODEL,
-        GEMINI_TTS_SECONDARY_FALLBACK_MODEL
-      ],
+      modelChain: GEMINI_TTS_MODEL_CHAIN,
       label: 'Stage 8 TTS Voiceover',
       userGeminiApiKeys: params.userGeminiApiKeys,
       allowAdminPool: params.allowAdminPool,
       apiVersion: 'v1beta',
       skipPoolCooldownOnQuota: true,
+      waitForShortRpmCooldownMs: 25_000,
       invokeForModel: async (ai, model) => {
         const callTts = (textToSpeak: string, includeSpeechMetadata: boolean) => {
           const part = includeSpeechMetadata
@@ -1025,6 +1039,276 @@ async function defaultSynthesizeSentenceVoiceover(params: {
     throw new Error('Synthesized voiceover WAV has invalid or zero duration.');
   }
   return { wavPath: params.destWavPath, durationSec };
+}
+
+/**
+ * Detects natural inter-sentence silence valleys inside a multi-sentence Gemini Pro WAV
+ * using FFmpeg `silencedetect` and slices it cleanly into per-sentence WAVs (+8% recap pace).
+ * Returns null if silence boundaries are ambiguous so caller safely falls back per sentence.
+ */
+export async function sliceGeminiBatchWavBySilence(params: {
+  rawBatchWavPath: string;
+  items: Array<{ sentenceIndex: number; text: string; destWavPath: string }>;
+  applyRecapPace?: boolean;
+}): Promise<Array<{ sentenceIndex: number; wavPath: string; durationSec: number }> | null> {
+  if (params.items.length === 0) return [];
+  const totalRawDur = await defaultProbeAudioDuration(params.rawBatchWavPath);
+  if (totalRawDur <= 0.2) return null;
+
+  let splitPoints: number[] | null = [];
+  if (params.items.length > 1) {
+    let detectStderr = '';
+    try {
+      const { stderr } = await execFileAsync(
+        'ffmpeg',
+        [
+          '-i',
+          params.rawBatchWavPath,
+          '-af',
+          'silencedetect=noise=-32dB:d=0.16',
+          '-f',
+          'null',
+          '-'
+        ],
+        { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }
+      );
+      detectStderr = stderr || '';
+    } catch (err: unknown) {
+      detectStderr =
+        err && typeof err === 'object' && 'stderr' in err
+          ? String((err as { stderr?: unknown }).stderr || '')
+          : '';
+    }
+    const silences = parseFfmpegSilenceIntervals(detectStderr);
+    splitPoints = computeBatchSentenceSplitPoints(
+      params.items.map((i) => i.text),
+      totalRawDur,
+      silences
+    );
+    if (!splitPoints || splitPoints.length !== params.items.length - 1) {
+      return null;
+    }
+  }
+
+  const boundaries = [0, ...splitPoints, totalRawDur];
+  const paceSuffix = params.applyRecapPace !== false ? ',atempo=1.0800' : '';
+  const results: Array<{ sentenceIndex: number; wavPath: string; durationSec: number }> = [];
+
+  for (let i = 0; i < params.items.length; i++) {
+    const item = params.items[i];
+    const startSec = Math.max(0, boundaries[i]);
+    const endSec = Math.min(totalRawDur, boundaries[i + 1]);
+    const sliceDur = endSec - startSec;
+    if (sliceDur <= 0.2) {
+      return null;
+    }
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          startSec.toFixed(3),
+          '-t',
+          sliceDur.toFixed(3),
+          '-i',
+          params.rawBatchWavPath,
+          '-af',
+          `silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse${paceSuffix}`,
+          '-ar',
+          '44100',
+          '-ac',
+          '2',
+          '-c:a',
+          'pcm_s16le',
+          item.destWavPath
+        ],
+        { timeout: 45_000 }
+      );
+      let dur = await defaultProbeAudioDuration(item.destWavPath);
+      if (dur <= 0.12) {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-ss',
+            startSec.toFixed(3),
+            '-t',
+            sliceDur.toFixed(3),
+            '-i',
+            params.rawBatchWavPath,
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-c:a',
+            'pcm_s16le',
+            item.destWavPath
+          ],
+          { timeout: 45_000 }
+        );
+        dur = await defaultProbeAudioDuration(item.destWavPath);
+      }
+      if (dur <= 0.12) {
+        return null;
+      }
+      results.push({
+        sentenceIndex: item.sentenceIndex,
+        wavPath: item.destWavPath,
+        durationSec: dur
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Synthesizes a compact batch of 2-5 consecutive sentences in ONE single Gemini Pro TTS API call
+ * (cutting Gemini Pro quota usage by ~5x so Free Tier & Admin keys run full 6-minute videos
+ * completely in Gemini Pro Voice!) and splits cleanly on natural silence valleys.
+ * Falls back safely to per-sentence Gemini Pro synthesis if silence splitting is ambiguous.
+ */
+async function defaultSynthesizeGeminiSentenceBatch(params: {
+  items: Array<{ sentenceIndex: number; text: string; destWavPath: string }>;
+  voiceId: string;
+  targetLanguage: string;
+  narrationTone: string;
+  userGeminiApiKeys?: string[];
+  allowAdminPool?: boolean;
+  synthesizeEdgeNeuralMp3?: (
+    text: string,
+    edgeVoiceName: string,
+    rateStr?: string,
+    pitchStr?: string
+  ) => Promise<Buffer | null>;
+}): Promise<Array<{ sentenceIndex: number; wavPath: string; durationSec: number }>> {
+  const voiceSpec = resolveOriginalRecapVoiceSpec(params.voiceId, params.targetLanguage);
+  if (params.items.length <= 1 || voiceSpec.engine === 'edge-neural') {
+    const out: Array<{ sentenceIndex: number; wavPath: string; durationSec: number }> = [];
+    for (const item of params.items) {
+      const res = await defaultSynthesizeSentenceVoiceover({
+        text: item.text,
+        voiceId: params.voiceId,
+        targetLanguage: params.targetLanguage,
+        narrationTone: params.narrationTone,
+        destWavPath: item.destWavPath,
+        userGeminiApiKeys: params.userGeminiApiKeys,
+        allowAdminPool: params.allowAdminPool,
+        synthesizeEdgeNeuralMp3: params.synthesizeEdgeNeuralMp3
+      });
+      out.push({ sentenceIndex: item.sentenceIndex, wavPath: res.wavPath, durationSec: res.durationSec });
+    }
+    return out;
+  }
+
+  const voiceName = VALID_PREBUILT_VOICES.has(voiceSpec.geminiVoiceName)
+    ? voiceSpec.geminiVoiceName
+    : 'Kore';
+  const joinedBatchText = params.items
+    .map((item) => sanitizeTextForTtsRetry(item.text))
+    .join('\n\n');
+
+  const batchRawWav = `${params.items[0].destWavPath}.batch_raw.wav`;
+  try {
+    const base64Audio = await executeAcrossModelChain({
+      modelChain: GEMINI_TTS_MODEL_CHAIN,
+      label: `Stage 8 Gemini Pro Batch TTS (${params.items.length} sentences)`,
+      userGeminiApiKeys: params.userGeminiApiKeys,
+      allowAdminPool: params.allowAdminPool,
+      apiVersion: 'v1beta',
+      skipPoolCooldownOnQuota: true,
+      waitForShortRpmCooldownMs: 25_000,
+      invokeForModel: async (ai, model) => {
+        const supportsSpeechMetadata = model.startsWith('gemini-3.8-');
+        const part = supportsSpeechMetadata
+          ? {
+              text: joinedBatchText,
+              speechMetadata: {
+                style: `${params.narrationTone} ${params.targetLanguage} video recap narrator. Pause briefly between paragraphs.`
+              }
+            }
+          : {
+              text: joinedBatchText
+            };
+
+        const res = await withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: [{ role: 'user', parts: [part] }],
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName }
+                }
+              }
+            }
+          }),
+          90_000,
+          `Gemini Pro Batch TTS (${model})`
+        );
+        const extracted = extractBase64AudioFromGeminiResponse(res);
+        if (extracted.base64Audio) {
+          return extracted.base64Audio;
+        }
+        throw new Error(
+          `TTS returned no audio data (model=${model}, finishReason=${extracted.finishReason || 'empty'}).`
+        );
+      }
+    });
+
+    const decoded = Buffer.from(base64Audio, 'base64');
+    const wavBuf =
+      decoded.length >= 4 && decoded.subarray(0, 4).toString('ascii') === 'RIFF'
+        ? decoded
+        : pcm16ToWav(decoded, 24000, 1);
+    fs.writeFileSync(batchRawWav, wavBuf);
+
+    const sliced = await sliceGeminiBatchWavBySilence({
+      rawBatchWavPath: batchRawWav,
+      items: params.items,
+      applyRecapPace: true
+    });
+    if (sliced && sliced.length === params.items.length) {
+      return sliced;
+    }
+    console.info(
+      `[DirectorFlow TTS] Batch silence split ambiguous for sentences #${params.items[0].sentenceIndex}-${params.items[params.items.length - 1].sentenceIndex}; synthesizing individually with Gemini Pro...`
+    );
+  } catch (batchErr) {
+    console.warn(
+      `[DirectorFlow TTS] Gemini Pro batch (${params.items.length} sentences) falling back to per-sentence synthesis:`,
+      batchErr instanceof Error ? batchErr.message : String(batchErr)
+    );
+  } finally {
+    try {
+      if (fs.existsSync(batchRawWav)) fs.unlinkSync(batchRawWav);
+    } catch {}
+  }
+
+  // Fallback per-sentence (still tries Gemini Pro first, then Edge safety net if truly out of quota)
+  const fallbackOut: Array<{ sentenceIndex: number; wavPath: string; durationSec: number }> = [];
+  for (const item of params.items) {
+    const res = await defaultSynthesizeSentenceVoiceover({
+      text: item.text,
+      voiceId: params.voiceId,
+      targetLanguage: params.targetLanguage,
+      narrationTone: params.narrationTone,
+      destWavPath: item.destWavPath,
+      userGeminiApiKeys: params.userGeminiApiKeys,
+      allowAdminPool: params.allowAdminPool,
+      synthesizeEdgeNeuralMp3: params.synthesizeEdgeNeuralMp3
+    });
+    fallbackOut.push({
+      sentenceIndex: item.sentenceIndex,
+      wavPath: res.wavPath,
+      durationSec: res.durationSec
+    });
+  }
+  return fallbackOut;
 }
 
 export async function synthesizeOriginalRecapTtsPreviewBuffer(params: {
@@ -2442,6 +2726,13 @@ export function createDefaultOriginalRecapAdapters(options: {
       ),
     synthesizeSentenceVoiceover: (params) =>
       defaultSynthesizeSentenceVoiceover({
+        ...params,
+        userGeminiApiKeys: options.userGeminiApiKeys,
+        allowAdminPool: options.allowAdminPool,
+        synthesizeEdgeNeuralMp3: options.synthesizeEdgeNeuralMp3
+      }),
+    synthesizeGeminiSentenceBatch: (params) =>
+      defaultSynthesizeGeminiSentenceBatch({
         ...params,
         userGeminiApiKeys: options.userGeminiApiKeys,
         allowAdminPool: options.allowAdminPool,

@@ -1424,7 +1424,7 @@ ${titleLine}${glossaryBlock}${refLines}- Preserve the EXACT same narrator speaki
   // role === 'scriptwriter'
   const burmeseRules = isBurmese
     ? `
-- မြန်မာစကားပြောဟန် တစ်ထပ်တည်းတူရမည်: Part ${prevPartNum} မှာသုံးခဲ့တဲ့ နာမ်စား (သူ/သူမ/ကောင်လေး/မင်းသား/ဦးလေး စသဖြင့်)၊ ဇာတ်ကောင်အမည်ခေါ်ပုံ၊ ဝါကျအဆုံးသတ်ပုံ (ဥပမာ - ပါတယ်/လိုက်တယ်/ဖြစ်သွားခဲ့တယ်/ဗျာ/နော်) နဲ့ ပြောပြတဲ့အရှိန်အဟုန်အတိုင်း တစ်ထပ်တည်း ဆက်ပြောရမည်။
+- မြန်မာစကားပြောဟန် တစ်ထပ်တည်းတူရမည်: Part ${prevPartNum} မှာသုံးခဲ့တဲ့ နာမ်စား (သူ/သူမ/ကောင်လေး/မင်းသား/ဦးလေး စသဖြင့်)၊ ဇာတ်ကောင်အမည်ခေါ်ပုံ၊ ဝါကျအဆုံးသတ်ပုံ (ဥပမာ - ပါတယ်/လိုက်ပါတယ်/ဖြစ်သွားခဲ့တယ်) နဲ့ ပြောပြတဲ့အရှိန်အဟုန်အတိုင်း တစ်ထပ်တည်း ဆက်ပြောရမည်။ "ခင်ဗျာ / ခဗျာ / ဗျာ / ရှင်" စတဲ့ စကားဖြည့်စာလုံးတွေကို ခဏခဏ ထပ်မသုံးရ။
 - ဗီဒီယိုအသစ်တစ်ပုဒ်လို လုံးဝမစရ: "ဒီနေ့ပြောပြပေးမယ့် ဇာတ်ကားကတော့..." / "ဒီဗီဒီယိုမှာတော့..." လို အစကနေပြန်မိတ်ဆက်ခြင်း လုံးဝမလုပ်ရ။
 - အပိုင်း (${ctx.partNumber}) အဆက်အဖြစ် တိုက်ရိုက်ဆက်ပြောပါ: Part ${prevPartNum} ရဲ့ နောက်ဆုံးစာကြောင်းကနေ ချောချောမွေ့မွေ့ တန်းဆက်ပြီး (ဥပမာ - "ရှေ့အပိုင်းမှာ ... ပြီးနောက် အခု အပိုင်း (${ctx.partNumber}) မှာတော့..." သို့မဟုတ် ဇာတ်လမ်းအဆက်အတိုင်း တိုက်ရိုက်) ဒီဗီဒီယိုထဲက အခန်းသစ်တွေကို ဆက်လက်ပြောပြပါ။`
     : `
@@ -1480,10 +1480,11 @@ Do not invent any fact outside the observed beat logs.`;
 export function buildStage3SpokenScriptRules(targetLanguage: string): string {
   if (isBurmeseLanguage(targetLanguage)) {
     return `CRITICAL BURMESE SPOKEN SCRIPT RULES:
-1. Write in 100% natural SPOKEN Burmese (စကားပြောဟန် — "ပါတယ်၊ လိုက်ပါတယ်၊ ဖြစ်သွားခဲ့တယ်"). NEVER use literary "သည်၊ ၏၊ ၌".
+1. Write in 100% natural SPOKEN Burmese movie-recap style (စကားပြောဟန် — "ပါတယ်၊ လိုက်ပါတယ်၊ ဖြစ်သွားပါတယ်၊ နေပါတယ်၊ ခဲ့ပါတယ်"). NEVER use literary "သည်၊ ၏၊ ၌".
 2. EVERY SINGLE SENTENCE MUST END WITH THE BURMESE FULL STOP "။" — NO EXCEPTIONS!
 3. Keep each sentence ~4.0 to 6.5 seconds of natural speech (~50 to 95 Burmese characters) with clear visual storytelling.
-4. Zero markdown, zero numbering, zero brackets, zero emojis inside "text".`;
+4. Zero markdown, zero numbering, zero brackets, zero emojis inside "text".
+5. STRICT ANTI-FILLER RULE: NEVER add repetitive polite filler words like "ခင်ဗျာ", "ခဗျာ", "ခင်ဗျ", "ဗျာ", "ဗျ", "ရှင်", or "နော်" at the end of sentences or between clauses. End sentences cleanly with natural storytelling verbs ("ပါတယ်", "လိုက်ပါတယ်", "ဖြစ်သွားပါတယ်", "သွားပါတယ်", "လာပါတယ်", "တော့တယ်").`;
   }
   return `CRITICAL SPOKEN SCRIPT RULES:
 1. Write in natural spoken ${targetLanguage} for voiceover narration.
@@ -1634,7 +1635,11 @@ Rules:
 6. Keep the rewritten sentence concise — equal or slightly shorter speaking duration than CURRENT SENTENCE (do NOT lengthen or expand it).
 7. Do not add timestamps.
 8. Do not add brackets or stage directions.
-9. Return JSON only.
+${
+  isBurmeseLanguage(params.targetLanguage)
+    ? '9. Remove any repetitive Burmese polite fillers ("ခင်ဗျာ", "ခဗျာ", "ခင်ဗျ", "ဗျာ", "ဗျ", "ရှင်") and end cleanly with natural spoken recap phrasing ("ပါတယ်", "လိုက်ပါတယ်", "ဖြစ်သွားပါတယ်").\n10. Return JSON only.'
+    : '9. Return JSON only.'
+}
 
 Return STRICT JSON ONLY:
 { "text": "Polished spoken narration sentence" }`;
@@ -2313,6 +2318,24 @@ export function formatObservedBeatLogsText(beats: AbsoluteSceneBeat[]): string {
 // SENTENCE SANITIZATION & VALIDATION
 // ============================================================================
 
+/**
+ * Removes repetitive Burmese polite filler suffixes ("ခင်ဗျာ", "ခဗျာ", "ခင်ဗျ", "ဗျာ", "ဗျ", "ရှင်")
+ * attached to narration verb endings or sentence boundaries, without ever altering real Burmese
+ * words that contain similar syllables (e.g. "ကဗျာ", "ဗျာဒိတ်", "ဘုရင်မရှင်").
+ */
+export function stripExcessiveBurmesePoliteFillers(text: string): string {
+  if (!text) return '';
+  let out = text;
+  // 1. Strip polite filler suffixes immediately after common Burmese spoken verb/clause endings
+  out = out.replace(
+    /(ပါတယ်|လိုက်ပါတယ်|လိုက်တယ်|ဖြစ်သွားပါတယ်|ဖြစ်သွားခဲ့တယ်|ဖြစ်သွားတယ်|သွားပါတယ်|သွားတယ်|နေပါတယ်|နေတယ်|လာပါတယ်|လာတယ်|ခဲ့ပါတယ်|ခဲ့တယ်|တော့ပါတယ်|တော့တယ်|ပါပြီ|ပြီ|ပါဘူး|မယ်|ပါမယ်|တယ်|တာပါ|တာပဲ|တာပေါ့|ပေါ့)\s*(?:ခင်ဗျာ|ခဗျာ|ခင်ဗျ|ဗျာ|ဗျ|ရှင်)(?=\s*(?:[။၊,.!?]|$))/g,
+    '$1'
+  );
+  // 2. Strip standalone "ခင်ဗျာ / ခဗျာ / ခင်ဗျ" filler tokens at sentence start or after pauses
+  out = out.replace(/(?:^|[\s၊,])(?:ခင်ဗျာ|ခဗျာ|ခင်ဗျ)(?=\s*(?:[။၊,.!?]|$))/g, '');
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 export function sanitizeSpokenSentenceText(text: string, targetLanguage: string): string {
   let clean = (text || '')
     .replace(/\[[^\]]*\]/g, '')
@@ -2325,7 +2348,9 @@ export function sanitizeSpokenSentenceText(text: string, targetLanguage: string)
   if (!clean) return '';
 
   if (isBurmeseLanguage(targetLanguage)) {
+    clean = stripExcessiveBurmesePoliteFillers(clean);
     clean = clean.replace(/[.!?]+$/g, '').trim();
+    if (!clean) return '';
     if (!clean.endsWith('။')) {
       clean = `${clean}။`;
     }
@@ -2335,6 +2360,162 @@ export function sanitizeSpokenSentenceText(text: string, targetLanguage: string)
     }
   }
   return clean;
+}
+
+export interface SilenceInterval {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  midSec: number;
+}
+
+/**
+ * Groups consecutive sentences into compact batches for Gemini Pro TTS so a 72-sentence
+ * 6-minute video uses ~15 Gemini Pro API calls instead of 72 (~5x quota reduction),
+ * while staying safely inside natural spoken phrasing length (~20-28s audio per batch).
+ */
+export function batchSentencesForGeminiTts<T extends { text: string }>(
+  items: readonly T[],
+  maxBatchSize = 5,
+  maxBatchChars = 360
+): T[][] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const safeMaxCount = Math.max(1, Math.min(8, Math.floor(maxBatchSize || 5)));
+  const safeMaxChars = Math.max(80, Math.floor(maxBatchChars || 360));
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentChars = 0;
+
+  for (const item of items) {
+    const len = String(item?.text || '').trim().length;
+    if (
+      current.length > 0 &&
+      (current.length >= safeMaxCount || currentChars + len + 4 > safeMaxChars)
+    ) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(item);
+    currentChars += len + 2;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
+/**
+ * Parses FFmpeg `silencedetect` stderr lines (`silence_start: X` / `silence_end: Y | silence_duration: Z`)
+ * into sorted silence valley intervals.
+ */
+export function parseFfmpegSilenceIntervals(stderr: string): SilenceInterval[] {
+  if (!stderr || typeof stderr !== 'string') return [];
+  const intervals: SilenceInterval[] = [];
+  let pendingStart: number | null = null;
+  const lines = stderr.split(/\r?\n/);
+
+  for (const line of lines) {
+    const startMatch = line.match(/silence_start:\s*([0-9.]+)/);
+    if (startMatch) {
+      const val = Number(startMatch[1]);
+      if (Number.isFinite(val)) pendingStart = val;
+      continue;
+    }
+    const endMatch = line.match(/silence_end:\s*([0-9.]+)(?:\s*\|\s*silence_duration:\s*([0-9.]+))?/);
+    if (endMatch) {
+      const endVal = Number(endMatch[1]);
+      const durVal = endMatch[2] ? Number(endMatch[2]) : NaN;
+      const startVal =
+        pendingStart !== null
+          ? pendingStart
+          : Number.isFinite(durVal)
+            ? Math.max(0, endVal - durVal)
+            : endVal;
+      pendingStart = null;
+      if (Number.isFinite(startVal) && Number.isFinite(endVal) && endVal > startVal) {
+        const durationSec = Number((endVal - startVal).toFixed(3));
+        const midSec = Number(((startVal + endVal) / 2).toFixed(3));
+        intervals.push({ startSec: startVal, endSec: endVal, durationSec, midSec });
+      }
+    }
+  }
+  return intervals.sort((a, b) => a.midSec - b.midSec);
+}
+
+/**
+ * Snaps N-1 inter-sentence cut points inside a multi-sentence Gemini Pro TTS WAV strictly to
+ * real detected silence valleys closest to each sentence's character-ratio expected boundary.
+ * Returns null if any boundary lacks a safe silence valley so the caller can fall back to
+ * per-sentence Gemini Pro synthesis with zero clipped syllables.
+ */
+export function computeBatchSentenceSplitPoints(
+  sentenceTexts: readonly string[],
+  totalDurationSec: number,
+  silences: readonly SilenceInterval[]
+): number[] | null {
+  const n = sentenceTexts.length;
+  if (n <= 1) return [];
+  if (!Number.isFinite(totalDurationSec) || totalDurationSec < n * 0.45) return null;
+
+  // Exclude leading/trailing outer silence margins
+  const innerSilences = silences.filter(
+    (s) => s.midSec > 0.3 && s.midSec < totalDurationSec - 0.3 && s.durationSec >= 0.14
+  );
+  if (innerSilences.length < n - 1) return null;
+
+  const weights = sentenceTexts.map((t) => Math.max(8, String(t || '').trim().length));
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+  if (totalWeight <= 0) return null;
+
+  const expectedCuts: number[] = [];
+  let accW = 0;
+  for (let i = 0; i < n - 1; i++) {
+    accW += weights[i];
+    expectedCuts.push((accW / totalWeight) * totalDurationSec);
+  }
+
+  const avgSentenceDur = totalDurationSec / n;
+  const maxDriftSec = Math.max(1.8, Math.min(4.2, avgSentenceDur * 0.65));
+  const minSliceDur = 0.35;
+  const chosen: number[] = [];
+  let prevCut = 0;
+  const usedSilenceIdx = new Set<number>();
+
+  for (let k = 0; k < expectedCuts.length; k++) {
+    const target = expectedCuts[k];
+    const remainingAfter = n - 1 - k;
+    const minAllowed = prevCut + minSliceDur;
+    const maxAllowed = totalDurationSec - remainingAfter * minSliceDur;
+
+    let bestIdx = -1;
+    let bestScore = Infinity;
+
+    for (let j = 0; j < innerSilences.length; j++) {
+      if (usedSilenceIdx.has(j)) continue;
+      const sil = innerSilences[j];
+      if (sil.midSec < minAllowed || sil.midSec > maxAllowed) continue;
+      const dist = Math.abs(sil.midSec - target);
+      if (dist > maxDriftSec) continue;
+      // Favor silence valleys closer to expected character proportion, with bonus for longer pauses
+      const durationBonus = Math.min(0.6, sil.durationSec * 0.65);
+      const score = dist - durationBonus;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = j;
+      }
+    }
+
+    if (bestIdx < 0) {
+      return null;
+    }
+    usedSilenceIdx.add(bestIdx);
+    const cutSec = Number(innerSilences[bestIdx].midSec.toFixed(3));
+    chosen.push(cutSec);
+    prevCut = cutSec;
+  }
+
+  return chosen;
 }
 
 export function validateGeneratedSentences(

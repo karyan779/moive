@@ -610,7 +610,7 @@ ORIGINAL RECAP AUTO FLOW — ENHANCED SCRIPT ARCHITECTURE:
 - STAGE A · MASTER STORY BLUEPRINT (masterBlueprint): First synthesize a tight chronological Master Story Blueprint (premise, main characters, key turning points, climax, and resolution) grounded 100% in actual observed video frames, on-screen text, and audio — zero invented events.
 - STAGE B · MAIN SPOKEN SCRIPT (scriptText): Write one cohesive, smooth Main Spoken Script flowing directly from your Master Story Blueprint in the exact selected Script Style and Narration Tone.${
     isBurmese
-      ? ' Use 100% authentic spoken Burmese (စကားပြောဟန်), strictly avoid stiff literary words ("သည်", "၏", "၌", "၍", "မည်"), and vary natural spoken sentence endings.'
+      ? ' Use 100% authentic spoken Burmese (စကားပြောဟန်), strictly avoid stiff literary words ("သည်", "၏", "၌", "၍", "မည်"), NEVER overuse repetitive polite fillers ("ခင်ဗျာ", "ခဗျာ", "ဗျာ", "ဗျ", "ရှင်"), and vary natural spoken sentence endings ("ပါတယ်", "လိုက်ပါတယ်", "ဖြစ်သွားပါတယ်").'
       : ''
   }
 - STAGE C · SYNCED TIMELINE CUES (cues): Break the Main Spoken Script into clean chronological millisecond cues [start_ms, end_ms] synced 1-to-1 to the video timeline with zero duplicate sentences.

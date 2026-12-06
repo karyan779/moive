@@ -4632,11 +4632,18 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                   data-testid="director-worker-progress"
                   className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/20 bg-amber-500/8 px-3 py-2 text-[11px]"
                 >
-                  <span className="truncate font-medium text-amber-800 dark:text-amber-200">
-                    {workerProgress.message || workerProgress.stage}
+                  <span className="flex items-center gap-2 truncate font-medium text-amber-800 dark:text-amber-200">
+                    {workerProgress.running > 0 && (
+                      <span className="inline-block size-2 shrink-0 rounded-full bg-amber-500 animate-pulse" />
+                    )}
+                    <span className="truncate">{workerProgress.message || workerProgress.stage}</span>
                   </span>
                   <span className="shrink-0 font-mono tabular-nums font-semibold text-stone-600 dark:text-slate-300">
-                    Running {workerProgress.running} · Queued {workerProgress.queued} · {workerProgress.completed}/{workerProgress.total}
+                    {workerProgress.stage === 'RENDER' &&
+                    workerProgress.total === 100 &&
+                    (workerProgress.message || '').includes('%')
+                      ? `${workerProgress.running > 0 ? 'Encoding' : 'Done'} · ${workerProgress.percent}%`
+                      : `Running ${workerProgress.running} · Queued ${workerProgress.queued} · ${workerProgress.completed}/${workerProgress.total}`}
                   </span>
                 </div>
               )}

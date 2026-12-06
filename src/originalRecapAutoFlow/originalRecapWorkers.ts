@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { resolveBrandGridCoords } from '../utils/recapEngine.ts';
 import { parseGeminiApiKeyList } from './geminiKeyPoolRotator.ts';
@@ -25,6 +25,7 @@ import {
   formatObservedBeatLogsText,
   sanitizeSpokenSentenceText,
   sanitizeSeriesContinuityContext,
+  batchSentencesForGeminiTts,
   validateGeneratedSentences,
   validateSceneMatchCandidate,
   normalizeAiSceneMatchCandidate,
@@ -528,6 +529,142 @@ async function defaultRenderSingleSegment(params: {
   return params.destSegmentPath;
 }
 
+export interface FfmpegLiveProgressInfo {
+  currentSec: number;
+  totalSec: number;
+  percent: number;
+  speed?: string;
+}
+
+export function formatRenderClockMmSs(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * Parses FFmpeg stderr status chunks (e.g. `frame= 412 ... time=00:01:23.45 ... speed=1.42x`)
+ * into a structured progress reading. Returns null when no valid timestamp is present.
+ */
+export function parseFfmpegProgressLine(
+  chunk: string,
+  totalDurationSec: number
+): FfmpegLiveProgressInfo | null {
+  if (!chunk || typeof chunk !== 'string') return null;
+  // Find the LAST `time=HH:MM:SS.xx` match in the chunk so batched buffers report the latest frame
+  const timeMatches = [...chunk.matchAll(/time=(\d{1,3}):(\d{2}):(\d{2}(?:\.\d+)?)/g)];
+  if (timeMatches.length === 0) return null;
+  const last = timeMatches[timeMatches.length - 1];
+  const hours = Number(last[1]);
+  const mins = Number(last[2]);
+  const secs = Number(last[3]);
+  if (!Number.isFinite(hours) || !Number.isFinite(mins) || !Number.isFinite(secs)) return null;
+  const currentSec = Math.max(0, hours * 3600 + mins * 60 + secs);
+  const totalSec = Number.isFinite(totalDurationSec) && totalDurationSec > 0 ? totalDurationSec : 0;
+  const rawPct = totalSec > 0 ? Math.round((currentSec / totalSec) * 100) : 0;
+  const percent = Math.max(0, Math.min(99, rawPct));
+  const speedMatches = [...chunk.matchAll(/speed=\s*([0-9.]+x)/g)];
+  const speed = speedMatches.length > 0 ? speedMatches[speedMatches.length - 1][1] : undefined;
+  return { currentSec, totalSec, percent, speed };
+}
+
+export async function runFfmpegWithProgress(
+  args: string[],
+  options: {
+    totalDurationSec: number;
+    timeoutMs?: number;
+    isCancelled?: () => boolean;
+    onProgress?: (info: FfmpegLiveProgressInfo) => void;
+    throttleMs?: number;
+  }
+): Promise<void> {
+  const timeoutMs = Math.max(5_000, options.timeoutMs ?? 900_000);
+  const throttleMs = Math.max(100, options.throttleMs ?? 1200);
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let settled = false;
+    let stderrTail = '';
+    let lastEmitAt = 0;
+    let lastPercent = -1;
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      if (cancelInterval) clearInterval(cancelInterval);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const killChild = () => {
+      try {
+        child.kill('SIGTERM');
+        setTimeout(() => {
+          try {
+            if (!child.killed) child.kill('SIGKILL');
+          } catch {}
+        }, 2000).unref();
+      } catch {}
+    };
+
+    const timeoutHandle = setTimeout(() => {
+      killChild();
+      finish(new Error(`FFmpeg render timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+
+    const cancelInterval = options.isCancelled
+      ? setInterval(() => {
+          if (options.isCancelled?.()) {
+            killChild();
+            finish(new WorkerNonRetryableError('CANCELLED', 'Cancelled during Video Render stage.'));
+          }
+        }, 500)
+      : null;
+
+    child.stderr?.on('data', (buf: Buffer) => {
+      const text = buf.toString('utf-8');
+      stderrTail = (stderrTail + text).slice(-4096);
+      if (!options.onProgress) return;
+      const parsed = parseFfmpegProgressLine(text, options.totalDurationSec);
+      if (!parsed) return;
+      const now = Date.now();
+      if (parsed.percent !== lastPercent || now - lastEmitAt >= throttleMs) {
+        if (now - lastEmitAt >= throttleMs || parsed.percent - lastPercent >= 2 || lastEmitAt === 0) {
+          lastEmitAt = now;
+          lastPercent = parsed.percent;
+          try {
+            options.onProgress(parsed);
+          } catch {}
+        }
+      }
+    });
+
+    child.on('error', (err) => {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    child.on('close', (code, signal) => {
+      if (code === 0) {
+        finish();
+      } else {
+        const tailLines = stderrTail
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-6)
+          .join(' | ');
+        finish(
+          new Error(
+            `FFmpeg exited with ${code !== null ? `code ${code}` : `signal ${signal || 'unknown'}`}${tailLines ? `: ${tailLines}` : ''}`
+          )
+        );
+      }
+    });
+  });
+}
+
 async function defaultConcatSegmentsAndFinalize(params: {
   jobId: string;
   segmentPaths: string[];
@@ -542,6 +679,9 @@ async function defaultConcatSegmentsAndFinalize(params: {
   watermarkImagePath?: string | null;
   editSettings?: OriginalRecapEditSettings;
   outputVideoPath: string;
+  expectedDurationSec?: number;
+  isCancelled?: () => boolean;
+  onRenderProgress?: (info: FfmpegLiveProgressInfo) => void;
 }): Promise<string> {
   const isDirectContiguous = Boolean(params.directSourcePath && params.directTrimRange);
   if (!isDirectContiguous && params.segmentPaths.length === 0) {
@@ -760,9 +900,17 @@ async function defaultConcatSegmentsAndFinalize(params: {
       params.outputVideoPath
     );
 
-    await execFileAsync('ffmpeg', ffmpegArgs, {
-      timeout: 900_000,
-      maxBuffer: 24 * 1024 * 1024
+    const expectedDurSec =
+      params.directTrimRange?.targetDurationSec ||
+      params.expectedDurationSec ||
+      params.probe.durationSec ||
+      0;
+
+    await runFfmpegWithProgress(ffmpegArgs, {
+      totalDurationSec: expectedDurSec,
+      timeoutMs: 900_000,
+      isCancelled: params.isCancelled,
+      onProgress: params.onRenderProgress
     });
 
     if (!fs.existsSync(params.outputVideoPath) || fs.statSync(params.outputVideoPath).size <= 0) {
@@ -1813,18 +1961,41 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
     // STAGE 6 — TTS WORKERS (Edge <=30 default 25 | Gemini 5, sorted by sentenceIndex)
     // ------------------------------------------------------------------------
     await checkPauseOrCancel();
+    const useBatchedGeminiProTts =
+      validatedVoice.ttsEngine === 'GEMINI_STANDARD_TTS' &&
+      !params.adapters?.synthesizeSentenceVoiceover &&
+      typeof adapters.synthesizeGeminiSentenceBatch === 'function' &&
+      validMatchedPairs.length >= 2;
+
+    const effectiveTtsConcurrency = useBatchedGeminiProTts
+      ? Math.max(1, Math.min(ttsWorkerLimit, 3))
+      : ttsWorkerLimit;
+
+    const ttsBatches = useBatchedGeminiProTts
+      ? batchSentencesForGeminiTts(
+          validMatchedPairs.map((pair) => ({
+            text: pair.sentence.text,
+            pair
+          })),
+          5,
+          360
+        )
+      : [];
+
     updateFlowStage(
       8,
       'running',
-      `Synthesizing TTS across ${validMatchedPairs.length} sentences (${validatedVoice.ttsEngine}, workers=${ttsWorkerLimit})...`
+      useBatchedGeminiProTts
+        ? `Synthesizing Gemini Pro Voice across ${validMatchedPairs.length} sentences in ${ttsBatches.length} smart batches (workers=${effectiveTtsConcurrency})...`
+        : `Synthesizing TTS across ${validMatchedPairs.length} sentences (${validatedVoice.ttsEngine}, workers=${ttsWorkerLimit})...`
     );
 
     const ttsManager = new WorkerManager({
-      concurrencyLimit: ttsWorkerLimit,
+      concurrencyLimit: effectiveTtsConcurrency,
       stage: 'TTS',
       maxRetries: cfg.maxRetries,
       retryDelayMs: cfg.retryDelayMs,
-      requestTimeoutMs: cfg.requestTimeoutMs,
+      requestTimeoutMs: Math.max(cfg.requestTimeoutMs, useBatchedGeminiProTts ? 180_000 : cfg.requestTimeoutMs),
       stopOnFatalError: cfg.stopOnFatalError,
       onProgress: emitProgress
     });
@@ -1841,145 +2012,246 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
       pair: { sentence: GeneratedSentenceItem; match: SceneMatchItem };
     }
 
-    const ttsTasks = validMatchedPairs.map((pair) => {
+    const postProcessRawSentenceAudio = async (
+      pair: { sentence: GeneratedSentenceItem; match: SceneMatchItem },
+      synth: { wavPath: string; durationSec: number },
+      tempoWavPath: string
+    ): Promise<TtsWorkerOutput> => {
       const s = pair.sentence;
       const m = pair.match;
       const reqDur = Number(Math.max(0.5, m.absEndSec - m.absStartSec).toFixed(3));
-      const rawWavPath = path.join(
-        ORIGINAL_RECAP_WORK_DIR,
-        `${jobId}_w_vo_raw_${s.index}.wav`
-      );
-      const tempoWavPath = path.join(
-        ORIGINAL_RECAP_WORK_DIR,
-        `${jobId}_w_vo_tempo_${s.index}.wav`
-      );
+      if (synth.wavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+        tempFilesToCleanup.push(synth.wavPath);
+      }
+
+      let workingPath = synth.wavPath;
+      let workingDuration = synth.durationSec;
+
+      // Apply explicit user voiceSpeed first if != 1.0
+      if (Math.abs(validatedVoice.voiceSpeed - 1.0) >= 0.025) {
+        const speedOut = await adapters.applyTempoToAudio(
+          workingPath,
+          tempoWavPath,
+          buildAtempoFilterChain(validatedVoice.voiceSpeed)
+        );
+        workingPath = speedOut.wavPath;
+        workingDuration = speedOut.durationSec;
+        if (workingPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+          tempFilesToCleanup.push(workingPath);
+        }
+      }
+
+      let finalWavPath = workingPath;
+      let finalDur = workingDuration;
+      let clipTempoRatio = 1.0;
+
+      // In Original full-duration mode, preserve real natural voice duration here so Stage 7
+      // can allocate exact contiguous full-video slots across [0, probe.durationSec] without
+      // premature per-clip distortion.
+      if (!isOriginalMode) {
+        const tempoPlan = computeVoiceoverTempoMatch(workingDuration, reqDur);
+        if (tempoPlan.warning) {
+          warnings.push(`Sentence #${s.index}: ${tempoPlan.warning}`);
+        }
+        clipTempoRatio = tempoPlan.tempoRatio;
+        if (tempoPlan.needsTempoAdjust) {
+          const fitOutPath = path.join(
+            ORIGINAL_RECAP_WORK_DIR,
+            `${jobId}_w_vo_fit_${s.index}.wav`
+          );
+          const adjusted = await adapters.applyTempoToAudio(
+            workingPath,
+            fitOutPath,
+            tempoPlan.atempoFilter
+          );
+          finalWavPath = adjusted.wavPath;
+          finalDur = adjusted.durationSec;
+          if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+            tempFilesToCleanup.push(finalWavPath);
+          }
+        }
+      }
 
       return {
-        taskId: `tts-${s.index}`,
-        stage: 'TTS' as const,
-        index: s.index,
-        dedupeKey: `tts-sentence-${s.index}`,
-        payload: {
-          taskId: `tts-${s.index}`,
-          stage: 'TTS',
-          index: s.index,
-          sentenceIndex: s.index,
-          text: s.text,
-          voiceId: validatedVoice.voiceId,
-          voiceName: validatedVoice.voiceName,
-          ttsEngine: validatedVoice.ttsEngine,
-          targetLanguage: params.targetLanguage,
-          voiceSpeed: validatedVoice.voiceSpeed,
-          requiredDurationSec: reqDur,
-          visualStartSec: m.absStartSec,
-          visualEndSec: m.absEndSec
-        },
-        onCleanup: () => {
-          safeUnlinkTemp(rawWavPath);
-          safeUnlinkTemp(tempoWavPath);
-        },
-        execute: async (): Promise<TtsWorkerOutput> => {
-          if (!s.text || !s.text.trim()) {
-            throw new WorkerNonRetryableError(
-              'MISSING_TEXT',
-              `Missing required text for TTS sentence #${s.index}.`
-            );
-          }
-          validateVoiceConfigForWorker(params.voiceConfig, params.targetLanguage);
+        sentenceIndex: s.index,
+        audioPath: finalWavPath,
+        audioDurationSec: Number(finalDur.toFixed(3)),
+        requiredDurationSec: reqDur,
+        rawDurationSec: Number(synth.durationSec.toFixed(3)),
+        tempoRatio: clipTempoRatio,
+        status: 'SUCCESS',
+        pair
+      };
+    };
 
-          const synth = await adapters.synthesizeSentenceVoiceover({
-            text: s.text,
+    let orderedTtsClips: TtsWorkerOutput[] = [];
+
+    if (useBatchedGeminiProTts) {
+      const batchTasks = ttsBatches.map((batchEntries, batchIdx) => {
+        const firstIdx = batchEntries[0].pair.sentence.index;
+        const batchItems = batchEntries.map((entry) => ({
+          pair: entry.pair,
+          rawWavPath: path.join(
+            ORIGINAL_RECAP_WORK_DIR,
+            `${jobId}_w_vo_raw_${entry.pair.sentence.index}.wav`
+          ),
+          tempoWavPath: path.join(
+            ORIGINAL_RECAP_WORK_DIR,
+            `${jobId}_w_vo_tempo_${entry.pair.sentence.index}.wav`
+          )
+        }));
+
+        return {
+          taskId: `tts-batch-${batchIdx + 1}`,
+          stage: 'TTS' as const,
+          index: firstIdx,
+          dedupeKey: `tts-batch-${batchIdx + 1}`,
+          payload: {
+            taskId: `tts-batch-${batchIdx + 1}`,
+            stage: 'TTS',
+            index: firstIdx,
+            sentenceIndices: batchItems.map((b) => b.pair.sentence.index),
             voiceId: validatedVoice.voiceId,
-            targetLanguage: params.targetLanguage,
-            narrationTone: params.narrationTone,
-            destWavPath: rawWavPath
-          });
-
-          if (synth.wavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
-            tempFilesToCleanup.push(synth.wavPath);
-          }
-
-          let workingPath = synth.wavPath;
-          let workingDuration = synth.durationSec;
-
-          // Apply explicit user voiceSpeed first if != 1.0
-          if (Math.abs(validatedVoice.voiceSpeed - 1.0) >= 0.025) {
-            const speedOut = await adapters.applyTempoToAudio(
-              workingPath,
-              tempoWavPath,
-              buildAtempoFilterChain(validatedVoice.voiceSpeed)
-            );
-            workingPath = speedOut.wavPath;
-            workingDuration = speedOut.durationSec;
-            if (workingPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
-              tempFilesToCleanup.push(workingPath);
+            ttsEngine: validatedVoice.ttsEngine
+          },
+          onCleanup: () => {
+            for (const b of batchItems) {
+              safeUnlinkTemp(b.rawWavPath);
+              safeUnlinkTemp(b.tempoWavPath);
             }
-          }
-
-          let finalWavPath = workingPath;
-          let finalDur = workingDuration;
-          let clipTempoRatio = 1.0;
-
-          // In Original full-duration mode, preserve real natural voice duration here so Stage 7
-          // can allocate exact contiguous full-video slots across [0, probe.durationSec] without
-          // premature per-clip distortion.
-          if (!isOriginalMode) {
-            const tempoPlan = computeVoiceoverTempoMatch(workingDuration, reqDur);
-            if (tempoPlan.warning) {
-              warnings.push(`Sentence #${s.index}: ${tempoPlan.warning}`);
-            }
-            clipTempoRatio = tempoPlan.tempoRatio;
-            if (tempoPlan.needsTempoAdjust) {
-              const fitOutPath = path.join(
-                ORIGINAL_RECAP_WORK_DIR,
-                `${jobId}_w_vo_fit_${s.index}.wav`
-              );
-              const adjusted = await adapters.applyTempoToAudio(
-                workingPath,
-                fitOutPath,
-                tempoPlan.atempoFilter
-              );
-              finalWavPath = adjusted.wavPath;
-              finalDur = adjusted.durationSec;
-              if (finalWavPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
-                tempFilesToCleanup.push(finalWavPath);
+          },
+          execute: async (): Promise<TtsWorkerOutput[]> => {
+            validateVoiceConfigForWorker(params.voiceConfig, params.targetLanguage);
+            for (const b of batchItems) {
+              if (!b.pair.sentence.text || !b.pair.sentence.text.trim()) {
+                throw new WorkerNonRetryableError(
+                  'MISSING_TEXT',
+                  `Missing required text for TTS sentence #${b.pair.sentence.index}.`
+                );
               }
             }
+            const rawResults = await adapters.synthesizeGeminiSentenceBatch!({
+              items: batchItems.map((b) => ({
+                sentenceIndex: b.pair.sentence.index,
+                text: b.pair.sentence.text,
+                destWavPath: b.rawWavPath
+              })),
+              voiceId: validatedVoice.voiceId,
+              targetLanguage: params.targetLanguage,
+              narrationTone: params.narrationTone
+            });
+            const byIdx = new Map(rawResults.map((r) => [r.sentenceIndex, r]));
+            const batchOut: TtsWorkerOutput[] = [];
+            for (const b of batchItems) {
+              const synth = byIdx.get(b.pair.sentence.index);
+              if (!synth) {
+                throw new Error(`Missing synthesized batch audio for sentence #${b.pair.sentence.index}.`);
+              }
+              batchOut.push(await postProcessRawSentenceAudio(b.pair, synth, b.tempoWavPath));
+            }
+            return batchOut;
           }
+        };
+      });
 
-          return {
+      const settledBatches = await ttsManager.submitAll(batchTasks);
+      workerStats.tts = ttsManager.getStageStats();
+      params.controller?._attachManager(null);
+
+      if (params.controller?.isCancelled()) {
+        throw new WorkerNonRetryableError('CANCELLED', 'Cancelled during TTS stage.');
+      }
+
+      const failedBatch = settledBatches.filter((t) => t.status !== 'SUCCESS' || !t.result);
+      if (failedBatch.length > 0) {
+        throw new Error(
+          `TTS failed on batch starting at sentence #${failedBatch[0].index}: ${failedBatch[0].error || failedBatch[0].status}`
+        );
+      }
+
+      orderedTtsClips = settledBatches
+        .flatMap((t) => t.result as TtsWorkerOutput[])
+        .sort((a, b) => a.sentenceIndex - b.sentenceIndex);
+    } else {
+      const ttsTasks = validMatchedPairs.map((pair) => {
+        const s = pair.sentence;
+        const m = pair.match;
+        const reqDur = Number(Math.max(0.5, m.absEndSec - m.absStartSec).toFixed(3));
+        const rawWavPath = path.join(
+          ORIGINAL_RECAP_WORK_DIR,
+          `${jobId}_w_vo_raw_${s.index}.wav`
+        );
+        const tempoWavPath = path.join(
+          ORIGINAL_RECAP_WORK_DIR,
+          `${jobId}_w_vo_tempo_${s.index}.wav`
+        );
+
+        return {
+          taskId: `tts-${s.index}`,
+          stage: 'TTS' as const,
+          index: s.index,
+          dedupeKey: `tts-sentence-${s.index}`,
+          payload: {
+            taskId: `tts-${s.index}`,
+            stage: 'TTS',
+            index: s.index,
             sentenceIndex: s.index,
-            audioPath: finalWavPath,
-            audioDurationSec: Number(finalDur.toFixed(3)),
+            text: s.text,
+            voiceId: validatedVoice.voiceId,
+            voiceName: validatedVoice.voiceName,
+            ttsEngine: validatedVoice.ttsEngine,
+            targetLanguage: params.targetLanguage,
+            voiceSpeed: validatedVoice.voiceSpeed,
             requiredDurationSec: reqDur,
-            rawDurationSec: Number(synth.durationSec.toFixed(3)),
-            tempoRatio: clipTempoRatio,
-            status: 'SUCCESS',
-            pair
-          };
-        }
-      };
-    });
+            visualStartSec: m.absStartSec,
+            visualEndSec: m.absEndSec
+          },
+          onCleanup: () => {
+            safeUnlinkTemp(rawWavPath);
+            safeUnlinkTemp(tempoWavPath);
+          },
+          execute: async (): Promise<TtsWorkerOutput> => {
+            if (!s.text || !s.text.trim()) {
+              throw new WorkerNonRetryableError(
+                'MISSING_TEXT',
+                `Missing required text for TTS sentence #${s.index}.`
+              );
+            }
+            validateVoiceConfigForWorker(params.voiceConfig, params.targetLanguage);
 
-    const settledTts = await ttsManager.submitAll(ttsTasks);
-    workerStats.tts = ttsManager.getStageStats();
-    params.controller?._attachManager(null);
+            const synth = await adapters.synthesizeSentenceVoiceover({
+              text: s.text,
+              voiceId: validatedVoice.voiceId,
+              targetLanguage: params.targetLanguage,
+              narrationTone: params.narrationTone,
+              destWavPath: rawWavPath
+            });
 
-    if (params.controller?.isCancelled()) {
-      throw new WorkerNonRetryableError('CANCELLED', 'Cancelled during TTS stage.');
+            return postProcessRawSentenceAudio(pair, synth, tempoWavPath);
+          }
+        };
+      });
+
+      const settledTts = await ttsManager.submitAll(ttsTasks);
+      workerStats.tts = ttsManager.getStageStats();
+      params.controller?._attachManager(null);
+
+      if (params.controller?.isCancelled()) {
+        throw new WorkerNonRetryableError('CANCELLED', 'Cancelled during TTS stage.');
+      }
+
+      const failedTts = settledTts.filter((t) => t.status !== 'SUCCESS' || !t.result);
+      if (failedTts.length > 0) {
+        throw new Error(
+          `TTS failed on sentence #${failedTts[0].index}: ${failedTts[0].error || failedTts[0].status}`
+        );
+      }
+
+      // Sort TTS results strictly by sentenceIndex (NEVER completion order)
+      orderedTtsClips = settledTts
+        .map((t) => t.result as TtsWorkerOutput)
+        .sort((a, b) => a.sentenceIndex - b.sentenceIndex);
     }
-
-    const failedTts = settledTts.filter((t) => t.status !== 'SUCCESS' || !t.result);
-    if (failedTts.length > 0) {
-      throw new Error(
-        `TTS failed on sentence #${failedTts[0].index}: ${failedTts[0].error || failedTts[0].status}`
-      );
-    }
-
-    // Sort TTS results strictly by sentenceIndex (NEVER completion order)
-    const orderedTtsClips = settledTts
-      .map((t) => t.result as TtsWorkerOutput)
-      .sort((a, b) => a.sentenceIndex - b.sentenceIndex);
 
     updateFlowStage(8, 'completed', `Synthesized ${orderedTtsClips.length} TTS clips.`);
 
@@ -2326,7 +2598,6 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
       stopOnFatalError: cfg.stopOnFatalError,
       onProgress: emitProgress
     });
-    params.controller?._attachManager(renderManager);
 
     const subTextByIdx = new Map<number, string>(
       subtitleTimeline.map((st) => [st.sentenceIndex, st.text])
@@ -2353,11 +2624,29 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
     const outputVideoPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_final.mp4`);
 
     if (useDirectSinglePass) {
+      // Detach any prior WorkerManager so controller.getProgress() reflects live single-pass progress
+      // instead of returning 0/0 from an unused renderManager.
+      params.controller?._attachManager(null);
+      const singlePassStartedAt = Date.now();
+      const totalLabel = formatRenderClockMmSs(contiguousCheck.targetDurationSec);
+      let lastLoggedMilestone = 0;
+
       updateFlowStage(
         12,
         'running',
         `Fast single-pass contiguous render active (${contiguousCheck.startSec.toFixed(1)}s–${contiguousCheck.endSec.toFixed(1)}s, skipping ${renderPairs.length}-segment slicing)...`
       );
+      emitProgress({
+        stage: 'RENDER',
+        queued: 0,
+        running: 1,
+        completed: 0,
+        failed: 0,
+        total: 100,
+        percent: 0,
+        message: `Single-Pass Render: 0% (0:00 / ${totalLabel})`
+      });
+
       outputVideo = await defaultConcatSegmentsAndFinalize({
         jobId,
         segmentPaths: [],
@@ -2375,11 +2664,54 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
         assFilePath,
         watermarkImagePath: renderCfg.watermarkImagePath || null,
         editSettings: renderCfg.editSettings,
-        outputVideoPath
+        outputVideoPath,
+        expectedDurationSec: contiguousCheck.targetDurationSec,
+        isCancelled: () => Boolean(params.controller?.isCancelled()),
+        onRenderProgress: (info) => {
+          const curLabel = formatRenderClockMmSs(info.currentSec);
+          const totLabel = formatRenderClockMmSs(info.totalSec || contiguousCheck.targetDurationSec);
+          const speedTag = info.speed ? ` · ${info.speed}` : '';
+          emitProgress({
+            stage: 'RENDER',
+            queued: 0,
+            running: 1,
+            completed: info.percent,
+            failed: 0,
+            total: 100,
+            percent: info.percent,
+            message: `Single-Pass Render: ${info.percent}% (${curLabel} / ${totLabel})${speedTag}`
+          });
+          const milestone = Math.floor(info.percent / 25) * 25;
+          if (milestone >= 25 && milestone > lastLoggedMilestone) {
+            lastLoggedMilestone = milestone;
+            updateFlowStage(
+              12,
+              'running',
+              `Single-Pass Render progress: ${info.percent}% (${curLabel} / ${totLabel})${speedTag}`
+            );
+          }
+        }
       });
-      workerStats.render = renderManager.getStageStats();
-      params.controller?._attachManager(null);
+
+      emitProgress({
+        stage: 'RENDER',
+        queued: 0,
+        running: 0,
+        completed: 100,
+        failed: 0,
+        total: 100,
+        percent: 100,
+        message: `Single-Pass Render: 100% (${totalLabel} / ${totalLabel})`
+      });
+      workerStats.render = {
+        ...emptyStageStats('VIDEO_RENDER', 1),
+        peakActiveWorkers: 1,
+        total: 1,
+        completed: 1,
+        totalDurationMs: Math.max(1, Date.now() - singlePassStartedAt)
+      };
     } else {
+      params.controller?._attachManager(renderManager);
       const renderTasks = renderPairs.map(({ match, voiceItem }) => {
         const sIdx = voiceItem.sentenceIndex;
         const destSegPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_seg_${sIdx}.mp4`);
@@ -2511,6 +2843,18 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
           outputVideoPath
         });
       } else {
+        const finalExpectedDur = assembled.durationSec || probe.durationSec || 0;
+        const finalTotalLabel = formatRenderClockMmSs(finalExpectedDur);
+        emitProgress({
+          stage: 'RENDER',
+          queued: 0,
+          running: 1,
+          completed: 0,
+          failed: 0,
+          total: 100,
+          percent: 0,
+          message: `Finalizing Video: 0% (0:00 / ${finalTotalLabel})`
+        });
         outputVideo = await defaultConcatSegmentsAndFinalize({
           jobId,
           segmentPaths: orderedRenderSegments.map((s) => s.segmentPath),
@@ -2522,7 +2866,34 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
           assFilePath,
           watermarkImagePath: renderCfg.watermarkImagePath || null,
           editSettings: renderCfg.editSettings,
-          outputVideoPath
+          outputVideoPath,
+          expectedDurationSec: finalExpectedDur,
+          isCancelled: () => Boolean(params.controller?.isCancelled()),
+          onRenderProgress: (info) => {
+            const curLabel = formatRenderClockMmSs(info.currentSec);
+            const totLabel = formatRenderClockMmSs(info.totalSec || finalExpectedDur);
+            const speedTag = info.speed ? ` · ${info.speed}` : '';
+            emitProgress({
+              stage: 'RENDER',
+              queued: 0,
+              running: 1,
+              completed: info.percent,
+              failed: 0,
+              total: 100,
+              percent: info.percent,
+              message: `Finalizing Video: ${info.percent}% (${curLabel} / ${totLabel})${speedTag}`
+            });
+          }
+        });
+        emitProgress({
+          stage: 'RENDER',
+          queued: 0,
+          running: 0,
+          completed: 100,
+          failed: 0,
+          total: 100,
+          percent: 100,
+          message: `Finalizing Video: 100% (${finalTotalLabel} / ${finalTotalLabel})`
         });
       }
     }

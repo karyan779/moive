@@ -80,7 +80,14 @@ export interface KeyPoolExecutionOptions {
    * Free Tier cap) without marking the underlying API key as globally cooled-down for text/video models.
    */
   modelName?: string;
+  /**
+   * When all keys for `modelName` are only resting on a short per-minute (RPM) cooldown that expires
+   * within this threshold (ms), briefly wait for the soonest key to recover and retry once instead of
+   * immediately exhausting the model.
+   */
+  waitForShortRpmCooldownMs?: number;
   nowMs?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
   onRotate?: (info: {
     failedLabel: string;
     failedMaskedKey: string;
@@ -120,6 +127,24 @@ export function markKeyCooldownForModel(
 ): void {
   if (!modelName || cooldownMs <= 0) return;
   perModelKeyQuotaCooldownUntil.set(`${modelName}::${keyId}`, nowMs + cooldownMs);
+}
+
+export function getSoonestModelCooldownRemainingMs(
+  modelName: string | undefined,
+  keyIds: readonly string[],
+  nowMs = Date.now()
+): number | null {
+  if (!modelName || keyIds.length === 0) return null;
+  let minRem: number | null = null;
+  for (const id of keyIds) {
+    const until = perModelKeyQuotaCooldownUntil.get(`${modelName}::${id}`);
+    if (!until || until <= nowMs) continue;
+    const rem = until - nowMs;
+    if (minRem === null || rem < minRem) {
+      minRem = rem;
+    }
+  }
+  return minRem;
 }
 
 export function parseGeminiApiKeyList(raw?: string | string[]): string[] {
@@ -418,6 +443,7 @@ export async function executeOriginalRecapWithGeminiKeyPool<T>(
 ): Promise<{ result: T; keyRec: AdminApiKeyRecord }> {
   const poolFile = options?.poolFilePath || ADMIN_API_KEY_POOL_FILE;
   const getNow = options?.nowMs || (() => Date.now());
+  const doSleep = options?.sleepFn || sleepMs;
   const allowAdminPool = options?.allowAdminPool !== false;
 
   const emptyPoolState = (): OriginalRecapPoolState => ({
@@ -471,22 +497,50 @@ export async function executeOriginalRecapWithGeminiKeyPool<T>(
   const baseTransientDelayMs = Math.max(0, options?.transientRetryDelayMs ?? 1500);
   const triedIds = new Set<string>();
   const modelCooldownKey = options?.skipPoolCooldownOnQuota ? options?.modelName : undefined;
-  if (modelCooldownKey) {
-    const checkNow = getNow();
-    for (const k of initialState.keys) {
-      if (isKeyCoolingDownForModel(modelCooldownKey, k.id, checkNow)) {
-        triedIds.add(k.id);
+  const allCandidateIds = [
+    ...initialState.keys.filter((k) => k.provider === 'gemini' && k.enabled).map((k) => k.id),
+    ...transientUserKeys.map((k) => k.id)
+  ];
+
+  const markCoolingKeysTried = (checkNow: number) => {
+    if (!modelCooldownKey) return;
+    for (const id of allCandidateIds) {
+      if (isKeyCoolingDownForModel(modelCooldownKey, id, checkNow)) {
+        triedIds.add(id);
       }
     }
-    for (const uk of transientUserKeys) {
-      if (isKeyCoolingDownForModel(modelCooldownKey, uk.id, checkNow)) {
-        triedIds.add(uk.id);
-      }
+  };
+  markCoolingKeysTried(getNow());
+
+  // If every key for this model is only in a brief RPM cooldown (e.g. 3 RPM burst on Gemini TTS),
+  // wait briefly for the soonest key to recover instead of immediately failing over out of Gemini Pro!
+  if (
+    modelCooldownKey &&
+    options?.waitForShortRpmCooldownMs &&
+    options.waitForShortRpmCooldownMs > 0 &&
+    triedIds.size >= allCandidateIds.length &&
+    allCandidateIds.length > 0
+  ) {
+    const soonestRem = getSoonestModelCooldownRemainingMs(
+      modelCooldownKey,
+      allCandidateIds,
+      getNow()
+    );
+    if (soonestRem !== null && soonestRem <= options.waitForShortRpmCooldownMs) {
+      const waitMs = Math.min(options.waitForShortRpmCooldownMs, Math.max(500, soonestRem + 250));
+      console.info(
+        `[OriginalRecap KeyPool] All keys for ${modelCooldownKey} are in short RPM rest; waiting ${Math.round(waitMs / 1000)}s to resume Gemini Pro...`
+      );
+      await doSleep(waitMs);
+      triedIds.clear();
+      markCoolingKeysTried(getNow());
     }
   }
-  let lastError: unknown = null;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  let lastError: unknown = null;
+  let waitedForRpmOnce = false;
+
+  for (let attempt = 0; attempt < maxAttempts + 1; attempt++) {
     const nowMs = getNow();
     const state = allowAdminPool ? loadOriginalRecapGeminiPoolState(options) : emptyPoolState();
     const { selected, nextCursor, updatedKeys } = pickNextOriginalRecapGeminiKey(
@@ -498,6 +552,31 @@ export async function executeOriginalRecapWithGeminiKeyPool<T>(
     state.keys = updatedKeys;
 
     if (!selected) {
+      // If we exhausted keys purely on short RPM bursts during this loop, wait once and retry
+      if (
+        !waitedForRpmOnce &&
+        modelCooldownKey &&
+        options?.waitForShortRpmCooldownMs &&
+        options.waitForShortRpmCooldownMs > 0
+      ) {
+        const soonestRem = getSoonestModelCooldownRemainingMs(
+          modelCooldownKey,
+          allCandidateIds,
+          getNow()
+        );
+        if (soonestRem !== null && soonestRem <= options.waitForShortRpmCooldownMs) {
+          waitedForRpmOnce = true;
+          const waitMs = Math.min(options.waitForShortRpmCooldownMs, Math.max(500, soonestRem + 250));
+          console.info(
+            `[OriginalRecap KeyPool] Waiting ${Math.round(waitMs / 1000)}s for ${modelCooldownKey} RPM window reset...`
+          );
+          await doSleep(waitMs);
+          triedIds.clear();
+          markCoolingKeysTried(getNow());
+          attempt = -1;
+          continue;
+        }
+      }
       break;
     }
 
@@ -550,10 +629,14 @@ export async function executeOriginalRecapWithGeminiKeyPool<T>(
             latest.totalFailovers = (latest.totalFailovers || 0) + 1;
             saveOriginalRecapGeminiPoolState(latest, poolFile);
           } else if (modelCooldownKey && !errInfo.isInvalidKey) {
-            // Isolate per-model quota exhaustion (e.g. Gemini TTS 10/day Free Tier cap) in memory
-            // so subsequent sentences skip already-exhausted TTS keys immediately without poisoning
-            // the key for Stage 1-7 text/video analysis!
-            const modelRestMs = Math.min(errInfo.cooldownMs || 90_000, 15 * 60_000);
+            // Isolate per-model quota exhaustion (e.g. Gemini TTS 10/day Free Tier cap or 3 RPM burst)
+            // in memory without poisoning the key for Stage 1-7 text/video analysis!
+            // Keep per-minute RPM cooldowns short (22s) so Gemini Pro recovers instead of dropping out;
+            // keep daily RPD cooldowns at 15m so exhausted daily keys are skipped immediately.
+            const isShortRpmBurst = errInfo.cooldownMs > 0 && errInfo.cooldownMs <= 90_000;
+            const modelRestMs = isShortRpmBurst
+              ? 22_000
+              : Math.min(errInfo.cooldownMs || 15 * 60_000, 15 * 60_000);
             markKeyCooldownForModel(modelCooldownKey, selected.id, modelRestMs, failNowMs);
           }
 
