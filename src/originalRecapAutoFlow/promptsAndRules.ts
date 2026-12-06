@@ -687,14 +687,104 @@ export interface OriginalRecapVideoEditFilterPlan {
  * Anti-Copyright effects (Mirror, Zoom, Crop, Color Shift presets, Film Grain, HD 1080p),
  * and Watermark Blur — applied BEFORE subtitle burn-in so subtitles stay sharp and upright.
  */
+export function resolveSafeRenderOutputFps(probeFps?: number): number {
+  const n = Number(probeFps);
+  if (!Number.isFinite(n) || n <= 0) return 30;
+  return Math.max(24, Math.min(30, Math.round(n)));
+}
+
+export function resolveSafeWorkingDimensions(
+  probeW: number,
+  probeH: number,
+  editSettings?: OriginalRecapEditSettings
+): { width: number; height: number } {
+  const safeW = Math.max(320, Math.round((probeW || 1280) / 2) * 2);
+  const safeH = Math.max(320, Math.round((probeH || 720) / 2) * 2);
+  const maxLongSide = editSettings?.outputHD ? 1920 : 1280;
+  const currentLongSide = Math.max(safeW, safeH);
+  if (currentLongSide <= maxLongSide) {
+    return { width: safeW, height: safeH };
+  }
+  const scale = maxLongSide / currentLongSide;
+  const w = Math.max(320, Math.floor((safeW * scale) / 2) * 2);
+  const h = Math.max(320, Math.floor((safeH * scale) / 2) * 2);
+  return { width: w, height: h };
+}
+
+export interface ContiguousTimelineCheck {
+  contiguous: boolean;
+  startSec: number;
+  endSec: number;
+  targetDurationSec: number;
+}
+
+/**
+ * Detects whether matched visual clips already form one uninterrupted contiguous span of the
+ * original source video (e.g. Original / မူရင်းအတိုင်း mode) with ~1.0x speed, allowing FFmpeg
+ * to stream the source video directly in ONE linear pass instead of slicing & concatenating 80+
+ * separate temp clips.
+ */
+export function isContiguousFullSourceTimeline(
+  matchedItems: ReadonlyArray<{
+    match: { absStartSec: number; absEndSec: number };
+    voiceItem: { voiceDurationSec: number };
+  }>,
+  sourceDurationSec?: number
+): ContiguousTimelineCheck {
+  if (!Array.isArray(matchedItems) || matchedItems.length === 0) {
+    return { contiguous: false, startSec: 0, endSec: 0, targetDurationSec: 0 };
+  }
+  const firstStart = Number(matchedItems[0].match.absStartSec) || 0;
+  let totalVoiceDur = 0;
+  let prevEnd = firstStart;
+
+  for (let i = 0; i < matchedItems.length; i++) {
+    const m = matchedItems[i].match;
+    const v = matchedItems[i].voiceItem;
+    const s = Number(m.absStartSec);
+    const e = Number(m.absEndSec);
+    const vDur = Number(v.voiceDurationSec);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || !Number.isFinite(vDur) || e <= s || vDur <= 0) {
+      return { contiguous: false, startSec: 0, endSec: 0, targetDurationSec: 0 };
+    }
+    if (i > 0 && Math.abs(s - prevEnd) > 0.15) {
+      return { contiguous: false, startSec: 0, endSec: 0, targetDurationSec: 0 };
+    }
+    const visDur = e - s;
+    const ratio = vDur / Math.max(0.05, visDur);
+    if (Math.abs(visDur - vDur) > 0.18 && (ratio < 0.96 || ratio > 1.04)) {
+      return { contiguous: false, startSec: 0, endSec: 0, targetDurationSec: 0 };
+    }
+    prevEnd = e;
+    totalVoiceDur += vDur;
+  }
+
+  const spanDur = prevEnd - firstStart;
+  if (spanDur <= 0.1 || Math.abs(spanDur - totalVoiceDur) > 0.5) {
+    return { contiguous: false, startSec: 0, endSec: 0, targetDurationSec: 0 };
+  }
+  const clampedEnd =
+    Number.isFinite(sourceDurationSec) && (sourceDurationSec as number) > 0
+      ? Math.min(prevEnd, sourceDurationSec as number)
+      : prevEnd;
+
+  return {
+    contiguous: true,
+    startSec: Math.max(0, Number(firstStart.toFixed(3))),
+    endSec: Math.max(0.2, Number(clampedEnd.toFixed(3))),
+    targetDurationSec: Math.max(0.2, Number(totalVoiceDur.toFixed(3)))
+  };
+}
+
 export function buildOriginalRecapVideoEditFilters(
   sourceW: number,
   sourceH: number,
   editSettings?: OriginalRecapEditSettings,
   inputLabel = '[vconcat]'
 ): OriginalRecapVideoEditFilterPlan {
-  const safeSrcW = Math.max(320, Math.round((sourceW || 1280) / 2) * 2);
-  const safeSrcH = Math.max(320, Math.round((sourceH || 720) / 2) * 2);
+  const safeWork = resolveSafeWorkingDimensions(sourceW, sourceH, editSettings);
+  const safeSrcW = safeWork.width;
+  const safeSrcH = safeWork.height;
   const cfg = editSettings || {};
   const aspectRatio: AspectRatioMode = cfg.aspectRatio || 'original';
   const fitMode: FramingFitMode = cfg.fitMode === 'crop' ? 'crop' : 'pad';
@@ -750,18 +840,20 @@ export function buildOriginalRecapVideoEditFilters(
       );
       curLabel = '[vframed]';
     } else {
+      const bgW = Math.max(180, Math.floor(outW / 4 / 2) * 2);
+      const bgH = Math.max(180, Math.floor(outH / 4 / 2) * 2);
       parts.push(`${curLabel}split=2[vbg_in][vfg_in]`);
       parts.push(
-        `[vbg_in]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:2,eq=brightness=-0.08:saturation=0.85[vbg_blur]`
+        `[vbg_in]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=6:2,eq=brightness=-0.08:saturation=0.85,scale=${outW}:${outH}:flags=bilinear[vbg_blur]`
       );
       parts.push(
-        `[vfg_in]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[vfg_scaled]`
+        `[vfg_in]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=bilinear[vfg_scaled]`
       );
       parts.push(`[vbg_blur][vfg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vframed]`);
       curLabel = '[vframed]';
     }
   } else if (outW !== safeSrcW || outH !== safeSrcH) {
-    parts.push(`${curLabel}scale=${outW}:${outH}:flags=lanczos,setsar=1[vframed]`);
+    parts.push(`${curLabel}scale=${outW}:${outH}:flags=bilinear,setsar=1[vframed]`);
     curLabel = '[vframed]';
   }
 

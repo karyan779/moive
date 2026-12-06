@@ -47,6 +47,9 @@ import {
   splitSubtitleTimelineItems,
   buildSubtitleAssText,
   buildOriginalRecapVideoEditFilters,
+  resolveSafeRenderOutputFps,
+  resolveSafeWorkingDimensions,
+  isContiguousFullSourceTimeline,
   type OriginalRecapCategory,
   type ScriptStyle,
   type NarrationTone,
@@ -444,6 +447,7 @@ async function defaultRenderSingleSegment(params: {
   visualEndSec: number;
   voiceoverDurationSec: number;
   includeOriginalAudio?: boolean;
+  editSettings?: OriginalRecapEditSettings;
   destSegmentPath: string;
 }): Promise<string> {
   const syncPlan = computeVisualClipSyncPlan(
@@ -451,18 +455,28 @@ async function defaultRenderSingleSegment(params: {
     params.visualEndSec,
     params.voiceoverDurationSec
   );
-  const segStart = syncPlan.effectiveStartSec.toFixed(3);
-  const segEnd = syncPlan.effectiveEndSec.toFixed(3);
+  const segStartNum = Math.max(0, syncPlan.effectiveStartSec);
+  const clipSpanSec = Math.max(0.15, syncPlan.effectiveEndSec - segStartNum);
+  const readWindowSec = (clipSpanSec + 0.6).toFixed(3);
+  const clipSpanStr = clipSpanSec.toFixed(3);
   const targetDurStr = Math.max(0.2, params.voiceoverDurationSec).toFixed(3);
   const safePadSec = (syncPlan.tailPadSec + 0.12).toFixed(3);
+  const safeFps = resolveSafeRenderOutputFps(params.probe.fps);
+  const workDims = resolveSafeWorkingDimensions(
+    params.probe.width,
+    params.probe.height,
+    params.editSettings
+  );
 
-  const vf = `trim=start=${segStart}:end=${segEnd},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${params.probe.fps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${params.probe.width}:${params.probe.height}:force_original_aspect_ratio=decrease,pad=${params.probe.width}:${params.probe.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`;
+  // Fast keyframe input seeking (-ss BEFORE -i) jumps directly to segStartNum in <10ms
+  // instead of software-decoding 5+ minutes of video from 0:00 on every single segment!
+  const vf = `trim=start=0:end=${clipSpanStr},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`;
 
   const preserveOrigAudio = Boolean(params.includeOriginalAudio && params.probe.hasAudio);
   const audioArgs: string[] = preserveOrigAudio
     ? [
         '-af',
-        `atrim=start=${segStart}:end=${segEnd},asetpts=PTS-STARTPTS,${buildAtempoFilterChain(1 / syncPlan.ptsScale)},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS`,
+        `atrim=start=0:end=${clipSpanStr},asetpts=PTS-STARTPTS,${buildAtempoFilterChain(1 / syncPlan.ptsScale)},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS`,
         '-c:a',
         'aac',
         '-ar',
@@ -474,26 +488,34 @@ async function defaultRenderSingleSegment(params: {
       ]
     : ['-an'];
 
+  const inputArgs: string[] = ['-y', '-threads', '2'];
+  if (segStartNum > 0.01) {
+    inputArgs.push('-ss', segStartNum.toFixed(3));
+  }
+  inputArgs.push('-i', params.sourcePath, '-t', readWindowSec);
+
   await execFileAsync(
     'ffmpeg',
     [
-      '-y',
-      '-i',
-      params.sourcePath,
+      ...inputArgs,
       '-vf',
       vf,
       ...audioArgs,
       '-c:v',
       'libx264',
       '-preset',
-      'ultrafast',
+      'veryfast',
       '-crf',
-      '18',
+      '21',
       '-pix_fmt',
       'yuv420p',
+      '-threads',
+      '2',
+      '-max_muxing_queue_size',
+      '1024',
       params.destSegmentPath
     ],
-    { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 }
+    { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 }
   );
 
   if (!fs.existsSync(params.destSegmentPath) || fs.statSync(params.destSegmentPath).size <= 0) {
@@ -505,6 +527,8 @@ async function defaultRenderSingleSegment(params: {
 async function defaultConcatSegmentsAndFinalize(params: {
   jobId: string;
   segmentPaths: string[];
+  directSourcePath?: string;
+  directTrimRange?: { startSec: number; endSec: number; targetDurationSec: number };
   probe: VideoProbeInfo;
   masterVoicePath: string;
   bgmPath: string | null;
@@ -515,39 +539,47 @@ async function defaultConcatSegmentsAndFinalize(params: {
   editSettings?: OriginalRecapEditSettings;
   outputVideoPath: string;
 }): Promise<string> {
-  if (params.segmentPaths.length === 0) {
+  const isDirectContiguous = Boolean(params.directSourcePath && params.directTrimRange);
+  if (!isDirectContiguous && params.segmentPaths.length === 0) {
     throw new Error('No rendered video segments available to concatenate.');
   }
 
   const concatListPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${params.jobId}_vid_concat.txt`);
   const preConcatPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${params.jobId}_vconcat.mp4`);
-  fs.writeFileSync(
-    concatListPath,
-    params.segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
-    'utf-8'
-  );
-
   let tempBrandLogoPath: string | null = null;
 
   try {
-    await execFileAsync(
-      'ffmpeg',
-      [
-        '-y',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
+    let primaryVideoInputPath = params.directSourcePath || preConcatPath;
+    if (!isDirectContiguous) {
+      fs.writeFileSync(
         concatListPath,
-        '-c',
-        'copy',
-        preConcatPath
-      ],
-      { timeout: 120_000 }
-    );
+        params.segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+        'utf-8'
+      );
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatListPath,
+          '-c',
+          'copy',
+          preConcatPath
+        ],
+        { timeout: 180_000 }
+      );
+      primaryVideoInputPath = preConcatPath;
+    }
 
-    const ffmpegArgs: string[] = ['-y', '-i', preConcatPath, '-i', params.masterVoicePath];
+    const ffmpegArgs: string[] = ['-y', '-threads', '2'];
+    if (isDirectContiguous && params.directTrimRange && params.directTrimRange.startSec > 0.01) {
+      ffmpegArgs.push('-ss', params.directTrimRange.startSec.toFixed(3));
+    }
+    ffmpegArgs.push('-i', primaryVideoInputPath, '-i', params.masterVoicePath);
     let nextInputIdx = 2;
     let bgmIdx: number | null = null;
     let sfxIdx: number | null = null;
@@ -567,7 +599,28 @@ async function defaultConcatSegmentsAndFinalize(params: {
     }
 
     const filterParts: string[] = [];
+    const safeFps = resolveSafeRenderOutputFps(params.probe.fps);
+    const workDims = resolveSafeWorkingDimensions(
+      params.probe.width,
+      params.probe.height,
+      params.editSettings
+    );
     let finalVideoLabel = '[0:v]';
+    let origAudioInputLabel = '0:a';
+
+    if (isDirectContiguous && params.directTrimRange) {
+      const targetDur = Math.max(0.2, params.directTrimRange.targetDurationSec).toFixed(3);
+      filterParts.push(
+        `[0:v]tpad=stop_mode=clone:stop_duration=1.5,fps=${safeFps},trim=duration=${targetDur},setpts=PTS-STARTPTS,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[vdirect]`
+      );
+      finalVideoLabel = '[vdirect]';
+      if (params.audioMix.useOriginalAudio && params.probe.hasAudio) {
+        filterParts.push(
+          `[0:a]apad=pad_dur=1.5,atrim=0:${targetDur},asetpts=PTS-STARTPTS[oadirect]`
+        );
+        origAudioInputLabel = 'oadirect';
+      }
+    }
 
     const brandLogoCfg = params.editSettings?.brandLogo;
     if (
@@ -595,8 +648,8 @@ async function defaultConcatSegmentsAndFinalize(params: {
     }
 
     const editPlan = buildOriginalRecapVideoEditFilters(
-      params.probe.width,
-      params.probe.height,
+      workDims.width,
+      workDims.height,
       params.editSettings,
       finalVideoLabel
     );
@@ -657,7 +710,7 @@ async function defaultConcatSegmentsAndFinalize(params: {
       hasSfx: sfxIdx !== null,
       sfxVolume: params.audioMix.sfxVolume,
       sfxDelayMs: params.audioMix.sfxDelayMs,
-      originalInputLabel: '0:a',
+      originalInputLabel: origAudioInputLabel,
       voiceInputLabel: '1:a',
       bgmInputLabel: bgmIdx !== null ? `${bgmIdx}:a` : 'bgm',
       sfxInputLabel: sfxIdx !== null ? `${sfxIdx}:a` : 'sfx'
@@ -676,11 +729,19 @@ async function defaultConcatSegmentsAndFinalize(params: {
       '-c:v',
       'libx264',
       '-preset',
-      'medium',
+      'veryfast',
       '-crf',
-      '21',
+      '22',
+      '-maxrate',
+      '6M',
+      '-bufsize',
+      '12M',
       '-pix_fmt',
       'yuv420p',
+      '-threads',
+      '2',
+      '-max_muxing_queue_size',
+      '1024',
       '-c:a',
       'aac',
       '-ar',
@@ -688,7 +749,7 @@ async function defaultConcatSegmentsAndFinalize(params: {
       '-ac',
       '2',
       '-b:a',
-      '192k',
+      '160k',
       '-movflags',
       '+faststart',
       '-shortest',
@@ -696,7 +757,7 @@ async function defaultConcatSegmentsAndFinalize(params: {
     );
 
     await execFileAsync('ffmpeg', ffmpegArgs, {
-      timeout: 300_000,
+      timeout: 900_000,
       maxBuffer: 24 * 1024 * 1024
     });
 
@@ -2276,153 +2337,190 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
     // Determine whether caller supplied custom renderSegment or custom renderFinalVideo
     const hasCustomFinalRenderer = Boolean(params.adapters?.renderFinalVideo);
     const hasCustomSegmentRenderer = Boolean(params.adapters?.renderSegment);
-    const useSegmentPreRender = hasCustomSegmentRenderer || !hasCustomFinalRenderer;
+    const hasCustomConcatRenderer = Boolean(params.adapters?.concatRenderedSegments);
+    const contiguousCheck =
+      !hasCustomSegmentRenderer && !hasCustomFinalRenderer && !hasCustomConcatRenderer
+        ? isContiguousFullSourceTimeline(renderPairs, probe.durationSec)
+        : { contiguous: false, startSec: 0, endSec: 0, targetDurationSec: 0 };
+    const useDirectSinglePass = contiguousCheck.contiguous;
+    const useSegmentPreRender =
+      !useDirectSinglePass && (hasCustomSegmentRenderer || !hasCustomFinalRenderer);
 
-    const renderTasks = renderPairs.map(({ match, voiceItem }) => {
-      const sIdx = voiceItem.sentenceIndex;
-      const destSegPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_seg_${sIdx}.mp4`);
-      const subtitleText = subTextByIdx.get(sIdx) ?? voiceItem.text;
-      const voiceoverAudioPath = ttsPathByIdx.get(sIdx) || assembled.wavPath;
+    const outputVideoPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_final.mp4`);
 
-      return {
-        taskId: `render-${sIdx}`,
-        stage: 'VIDEO_RENDER' as const,
-        index: sIdx,
-        dedupeKey: `render-sentence-${sIdx}`,
-        payload: {
+    if (useDirectSinglePass) {
+      updateFlowStage(
+        12,
+        'running',
+        `Fast single-pass contiguous render active (${contiguousCheck.startSec.toFixed(1)}s–${contiguousCheck.endSec.toFixed(1)}s, skipping ${renderPairs.length}-segment slicing)...`
+      );
+      outputVideo = await defaultConcatSegmentsAndFinalize({
+        jobId,
+        segmentPaths: [],
+        directSourcePath: sourcePath,
+        directTrimRange: {
+          startSec: contiguousCheck.startSec,
+          endSec: contiguousCheck.endSec,
+          targetDurationSec: contiguousCheck.targetDurationSec
+        },
+        probe,
+        masterVoicePath: assembled.wavPath,
+        bgmPath,
+        sfxPath,
+        audioMix,
+        assFilePath,
+        watermarkImagePath: renderCfg.watermarkImagePath || null,
+        editSettings: renderCfg.editSettings,
+        outputVideoPath
+      });
+      workerStats.render = renderManager.getStageStats();
+      params.controller?._attachManager(null);
+    } else {
+      const renderTasks = renderPairs.map(({ match, voiceItem }) => {
+        const sIdx = voiceItem.sentenceIndex;
+        const destSegPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_seg_${sIdx}.mp4`);
+        const subtitleText = subTextByIdx.get(sIdx) ?? voiceItem.text;
+        const voiceoverAudioPath = ttsPathByIdx.get(sIdx) || assembled.wavPath;
+
+        return {
           taskId: `render-${sIdx}`,
-          stage: 'VIDEO_RENDER',
+          stage: 'VIDEO_RENDER' as const,
           index: sIdx,
-          sentenceIndex: sIdx,
-          sourceVideo: sourcePath,
-          visualStartSec: match.absStartSec,
-          visualEndSec: match.absEndSec,
-          voiceoverAudioPath,
-          subtitleText
-        },
-        onCleanup: () => {
-          safeUnlinkTemp(destSegPath);
-        },
-        execute: async ({ signal }: { signal: AbortSignal }) => {
-          if (!useSegmentPreRender) {
-            return {
-              sentenceIndex: sIdx,
-              segmentPath: destSegPath,
-              match,
-              voiceItem
-            };
-          }
-          if (adapters.renderSegment) {
-            const segPath = await adapters.renderSegment({
-              jobId,
-              sentenceIndex: sIdx,
+          dedupeKey: `render-sentence-${sIdx}`,
+          payload: {
+            taskId: `render-${sIdx}`,
+            stage: 'VIDEO_RENDER',
+            index: sIdx,
+            sentenceIndex: sIdx,
+            sourceVideo: sourcePath,
+            visualStartSec: match.absStartSec,
+            visualEndSec: match.absEndSec,
+            voiceoverAudioPath,
+            subtitleText
+          },
+          onCleanup: () => {
+            safeUnlinkTemp(destSegPath);
+          },
+          execute: async ({ signal }: { signal: AbortSignal }) => {
+            if (!useSegmentPreRender) {
+              return {
+                sentenceIndex: sIdx,
+                segmentPath: destSegPath,
+                match,
+                voiceItem
+              };
+            }
+            if (adapters.renderSegment) {
+              const segPath = await adapters.renderSegment({
+                jobId,
+                sentenceIndex: sIdx,
+                sourcePath,
+                probe,
+                visualStartSec: match.absStartSec,
+                visualEndSec: match.absEndSec,
+                voiceoverDurationSec: voiceItem.voiceDurationSec,
+                voiceoverAudioPath,
+                subtitleText,
+                destSegmentPath: destSegPath,
+                signal
+              });
+              if (segPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
+                tempFilesToCleanup.push(segPath);
+              }
+              return { sentenceIndex: sIdx, segmentPath: segPath, match, voiceItem };
+            }
+
+            const segPath = await defaultRenderSingleSegment({
               sourcePath,
               probe,
               visualStartSec: match.absStartSec,
               visualEndSec: match.absEndSec,
               voiceoverDurationSec: voiceItem.voiceDurationSec,
-              voiceoverAudioPath,
-              subtitleText,
-              destSegmentPath: destSegPath,
-              signal
+              includeOriginalAudio: audioMix.useOriginalAudio,
+              editSettings: renderCfg.editSettings,
+              destSegmentPath: destSegPath
             });
-            if (segPath.startsWith(ORIGINAL_RECAP_WORK_DIR)) {
-              tempFilesToCleanup.push(segPath);
-            }
+            tempFilesToCleanup.push(segPath);
             return { sentenceIndex: sIdx, segmentPath: segPath, match, voiceItem };
           }
-
-          const segPath = await defaultRenderSingleSegment({
-            sourcePath,
-            probe,
-            visualStartSec: match.absStartSec,
-            visualEndSec: match.absEndSec,
-            voiceoverDurationSec: voiceItem.voiceDurationSec,
-            includeOriginalAudio: audioMix.useOriginalAudio,
-            destSegmentPath: destSegPath
-          });
-          tempFilesToCleanup.push(segPath);
-          return { sentenceIndex: sIdx, segmentPath: segPath, match, voiceItem };
-        }
-      };
-    });
-
-    const settledRender = await renderManager.submitAll(renderTasks);
-    workerStats.render = renderManager.getStageStats();
-    params.controller?._attachManager(null);
-
-    if (params.controller?.isCancelled()) {
-      throw new WorkerNonRetryableError('CANCELLED', 'Cancelled during Video Render stage.');
-    }
-
-    const failedRender = settledRender.filter((t) => t.status !== 'SUCCESS' || !t.result);
-    if (failedRender.length > 0) {
-      throw new Error(
-        `Render failed on segment #${failedRender[0].index}: ${failedRender[0].error || failedRender[0].status}`
-      );
-    }
-
-    // Sort segments strictly by sentenceIndex ascending before final concatenation
-    const orderedRenderSegments = settledRender
-      .map(
-        (t) =>
-          t.result as {
-            sentenceIndex: number;
-            segmentPath: string;
-            match: SceneMatchItem;
-            voiceItem: VoiceoverTimelineItem;
-          }
-      )
-      .sort((a, b) => a.sentenceIndex - b.sentenceIndex);
-
-    const outputVideoPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_final.mp4`);
-
-    if (adapters.concatRenderedSegments) {
-      outputVideo = await adapters.concatRenderedSegments({
-        jobId,
-        segmentPaths: orderedRenderSegments.map((s) => s.segmentPath),
-        probe,
-        masterVoicePath: assembled.wavPath,
-        bgmPath,
-        sfxPath,
-        audioMix,
-        assFilePath,
-        watermarkImagePath: renderCfg.watermarkImagePath || null,
-        editSettings: renderCfg.editSettings,
-        outputVideoPath
+        };
       });
-    } else if (!useSegmentPreRender && adapters.renderFinalVideo) {
-      outputVideo = await adapters.renderFinalVideo({
-        jobId,
-        sourcePath,
-        probe,
-        matchedItems: orderedRenderSegments.map((s) => ({
-          match: s.match,
-          voiceItem: s.voiceItem
-        })),
-        masterVoicePath: assembled.wavPath,
-        bgmPath,
-        sfxPath,
-        audioMix,
-        assFilePath,
-        watermarkImagePath: renderCfg.watermarkImagePath || null,
-        editSettings: renderCfg.editSettings,
-        outputVideoPath
-      });
-    } else {
-      outputVideo = await defaultConcatSegmentsAndFinalize({
-        jobId,
-        segmentPaths: orderedRenderSegments.map((s) => s.segmentPath),
-        probe,
-        masterVoicePath: assembled.wavPath,
-        bgmPath,
-        sfxPath,
-        audioMix,
-        assFilePath,
-        watermarkImagePath: renderCfg.watermarkImagePath || null,
-        editSettings: renderCfg.editSettings,
-        outputVideoPath
-      });
+
+      const settledRender = await renderManager.submitAll(renderTasks);
+      workerStats.render = renderManager.getStageStats();
+      params.controller?._attachManager(null);
+
+      if (params.controller?.isCancelled()) {
+        throw new WorkerNonRetryableError('CANCELLED', 'Cancelled during Video Render stage.');
+      }
+
+      const failedRender = settledRender.filter((t) => t.status !== 'SUCCESS' || !t.result);
+      if (failedRender.length > 0) {
+        throw new Error(
+          `Render failed on segment #${failedRender[0].index}: ${failedRender[0].error || failedRender[0].status}`
+        );
+      }
+
+      // Sort segments strictly by sentenceIndex ascending before final concatenation
+      const orderedRenderSegments = settledRender
+        .map(
+          (t) =>
+            t.result as {
+              sentenceIndex: number;
+              segmentPath: string;
+              match: SceneMatchItem;
+              voiceItem: VoiceoverTimelineItem;
+            }
+        )
+        .sort((a, b) => a.sentenceIndex - b.sentenceIndex);
+
+      if (adapters.concatRenderedSegments) {
+        outputVideo = await adapters.concatRenderedSegments({
+          jobId,
+          segmentPaths: orderedRenderSegments.map((s) => s.segmentPath),
+          probe,
+          masterVoicePath: assembled.wavPath,
+          bgmPath,
+          sfxPath,
+          audioMix,
+          assFilePath,
+          watermarkImagePath: renderCfg.watermarkImagePath || null,
+          editSettings: renderCfg.editSettings,
+          outputVideoPath
+        });
+      } else if (!useSegmentPreRender && adapters.renderFinalVideo) {
+        outputVideo = await adapters.renderFinalVideo({
+          jobId,
+          sourcePath,
+          probe,
+          matchedItems: orderedRenderSegments.map((s) => ({
+            match: s.match,
+            voiceItem: s.voiceItem
+          })),
+          masterVoicePath: assembled.wavPath,
+          bgmPath,
+          sfxPath,
+          audioMix,
+          assFilePath,
+          watermarkImagePath: renderCfg.watermarkImagePath || null,
+          editSettings: renderCfg.editSettings,
+          outputVideoPath
+        });
+      } else {
+        outputVideo = await defaultConcatSegmentsAndFinalize({
+          jobId,
+          segmentPaths: orderedRenderSegments.map((s) => s.segmentPath),
+          probe,
+          masterVoicePath: assembled.wavPath,
+          bgmPath,
+          sfxPath,
+          audioMix,
+          assFilePath,
+          watermarkImagePath: renderCfg.watermarkImagePath || null,
+          editSettings: renderCfg.editSettings,
+          outputVideoPath
+        });
+      }
     }
 
     updateFlowStage(12, 'completed', `Final video rendered: ${path.basename(outputVideo)}`);

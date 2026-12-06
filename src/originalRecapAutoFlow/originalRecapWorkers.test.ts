@@ -2568,6 +2568,118 @@ test('POST /api/original-recap/export-size asyncMode returns 202 and completes v
   }
 });
 
+test('Step 12 render optimizer detects contiguous Original timeline, caps 4K/60fps safely, and renders fast single-pass MP4 via real FFmpeg', async () => {
+  const {
+    isContiguousFullSourceTimeline,
+    resolveSafeRenderOutputFps,
+    resolveSafeWorkingDimensions,
+    buildOriginalRecapVideoEditFilters
+  } = await import('./promptsAndRules.ts');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+
+  // 1. 60fps phone video caps cleanly to 30fps; 24fps stays 24fps
+  assert.equal(resolveSafeRenderOutputFps(60), 30);
+  assert.equal(resolveSafeRenderOutputFps(24), 24);
+  assert.equal(resolveSafeRenderOutputFps(undefined), 30);
+
+  // 2. 4K vertical phone upload (2160x3840) caps to 720x1280 standard / 1080x1920 HD
+  const stdDims = resolveSafeWorkingDimensions(2160, 3840, { outputHD: false });
+  assert.equal(stdDims.width, 720);
+  assert.equal(stdDims.height, 1280);
+  const hdDims = resolveSafeWorkingDimensions(2160, 3840, { outputHD: true });
+  assert.equal(hdDims.width, 1080);
+  assert.equal(hdDims.height, 1920);
+
+  // 3. Downscaled 4x blur-pad filter in buildOriginalRecapVideoEditFilters uses fast boxblur=6:2
+  const editPlan = buildOriginalRecapVideoEditFilters(1920, 1080, {
+    aspectRatio: '9:16',
+    fitMode: 'pad',
+    outputHD: false
+  });
+  const graphStr = editPlan.filterGraphParts.join(';');
+  assert.ok(graphStr.includes('boxblur=6:2'), 'Expected fast downscaled boxblur=6:2');
+  assert.ok(!graphStr.includes('boxblur=22:2'), 'Should not use slow full-res boxblur=22:2');
+
+  // 4. Contiguous Original mode timeline (simulating 72 segments across 360s = 6:00 video) -> single-pass!
+  const original6MinPairs = Array.from({ length: 72 }, (_, i) => ({
+    match: { absStartSec: i * 5, absEndSec: (i + 1) * 5 },
+    voiceItem: { voiceDurationSec: 5 }
+  }));
+  const contig = isContiguousFullSourceTimeline(original6MinPairs, 360);
+  assert.equal(contig.contiguous, true);
+  assert.equal(contig.startSec, 0);
+  assert.equal(contig.endSec, 360);
+  assert.equal(contig.targetDurationSec, 360);
+
+  // 5. Non-contiguous trimmed recap clips -> stays false (uses fast -ss segment path)
+  const trimmedPairs = [
+    { match: { absStartSec: 4, absEndSec: 9 }, voiceItem: { voiceDurationSec: 5 } },
+    { match: { absStartSec: 42, absEndSec: 47 }, voiceItem: { voiceDurationSec: 5 } }
+  ];
+  assert.equal(isContiguousFullSourceTimeline(trimmedPairs, 360).contiguous, false);
+
+  // 6. Real FFmpeg fast single-pass render on a 4s 60fps source with blur-pad 9:16 finishes rapidly with exact duration
+  const tmpDir = fs.mkdtempSync(path.join(ORIGINAL_RECAP_WORK_DIR, 'fast_orig_'));
+  const srcMp4 = path.join(tmpDir, 'src60.mp4');
+  const voiceWav = path.join(tmpDir, 'voice.wav');
+  const outMp4 = path.join(tmpDir, 'out_fast.mp4');
+  try {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:d=4:r=60',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest',
+      srcMp4
+    ]);
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'sine=frequency=660:duration=4',
+      '-ar', '44100', '-ac', '2',
+      voiceWav
+    ]);
+    const defaultAdapters = createDefaultOriginalRecapAdapters();
+    const probe = await defaultAdapters.probeVideo(srcMp4);
+    const t0 = Date.now();
+    await defaultAdapters.renderFinalVideo({
+      jobId: 'fast_single_pass_test',
+      sourcePath: srcMp4,
+      probe,
+      matchedItems: [
+        {
+          match: { sentenceIndex: 1, relStartSec: 0, relEndSec: 2, absStartSec: 0, absEndSec: 2, reason: 'orig', needsFallback: false },
+          voiceItem: { sentenceIndex: 1, text: 'a', voiceStartSec: 0, voiceEndSec: 2, voiceDurationSec: 2, visualStartSec: 0, visualEndSec: 2, visualDurationSec: 2, tempoRatio: 1, rawVoiceDurationSec: 2 }
+        },
+        {
+          match: { sentenceIndex: 2, relStartSec: 2, relEndSec: 4, absStartSec: 2, absEndSec: 4, reason: 'orig', needsFallback: false },
+          voiceItem: { sentenceIndex: 2, text: 'b', voiceStartSec: 2, voiceEndSec: 4, voiceDurationSec: 2, visualStartSec: 2, visualEndSec: 4, visualDurationSec: 2, tempoRatio: 1, rawVoiceDurationSec: 2 }
+        }
+      ],
+      masterVoicePath: voiceWav,
+      bgmPath: null,
+      sfxPath: null,
+      audioMix: buildAudioMixFilterGraph({
+        useOriginalAudio: false,
+        hasSourceAudio: probe.hasAudio,
+        hasBgm: false,
+        hasSfx: false
+      }),
+      assFilePath: null,
+      editSettings: { aspectRatio: '9:16', fitMode: 'pad', outputHD: false },
+      outputVideoPath: outMp4
+    });
+    const elapsedMs = Date.now() - t0;
+    const outProbe = await defaultAdapters.probeVideo(outMp4);
+    assert.ok(outProbe.durationSec >= 3.85 && outProbe.durationSec <= 4.15, `Expected ~4.0s output, got ${outProbe.durationSec}s`);
+    assert.ok(outProbe.fps <= 30.5, `Expected output fps capped <= 30, got ${outProbe.fps}`);
+    assert.ok(elapsedMs < 20_000, `Expected fast single-pass render <20s, took ${elapsedMs}ms`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

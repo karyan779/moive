@@ -50,6 +50,9 @@ import {
   buildSubtitleAssText,
   resolveOriginalRecapVoiceSpec,
   buildOriginalRecapVideoEditFilters,
+  resolveSafeRenderOutputFps,
+  resolveSafeWorkingDimensions,
+  isContiguousFullSourceTimeline,
   type OriginalRecapInput,
   type OriginalRecapEditSettings,
   type OriginalRecapResult,
@@ -1023,13 +1026,21 @@ async function defaultRenderFinalVideo(params: {
     throw new Error('No matched scene intervals available for final video render.');
   }
 
+  const safeFps = resolveSafeRenderOutputFps(probe.fps);
+  const workDims = resolveSafeWorkingDimensions(probe.width, probe.height, editSettings);
+  const contiguousCheck = isContiguousFullSourceTimeline(matchedItems, probe.durationSec);
+
   // Build inputs:
   // 0: source video
   // 1: master voiceover wav
   // optional: bgm (looped)
   // optional: sfx
   // optional: watermark image overlay
-  const ffmpegArgs: string[] = ['-y', '-i', sourcePath, '-i', masterVoicePath];
+  const ffmpegArgs: string[] = ['-y', '-threads', '2'];
+  if (contiguousCheck.contiguous && contiguousCheck.startSec > 0.01) {
+    ffmpegArgs.push('-ss', contiguousCheck.startSec.toFixed(3));
+  }
+  ffmpegArgs.push('-i', sourcePath, '-i', masterVoicePath);
   let nextInputIdx = 2;
   let bgmIdx: number | null = null;
   let sfxIdx: number | null = null;
@@ -1051,39 +1062,54 @@ async function defaultRenderFinalVideo(params: {
   const filterParts: string[] = [];
   const videoSegLabels: string[] = [];
   const origAudioSegLabels: string[] = [];
+  let origAudioLabel: string | undefined;
 
-  // Trim, gentle setpts, pad buffer, fps, and exact duration trim for every matched scene interval
-  // so every visual clip locks frame-exact to the voiceover timeline with zero cumulative A/V drift
-  matchedItems.forEach(({ match, voiceItem }, i) => {
-    const syncPlan = computeVisualClipSyncPlan(
-      match.absStartSec,
-      match.absEndSec,
-      voiceItem.voiceDurationSec
-    );
-    const segStart = syncPlan.effectiveStartSec.toFixed(3);
-    const segEnd = syncPlan.effectiveEndSec.toFixed(3);
-    const targetDurStr = voiceItem.voiceDurationSec.toFixed(3);
-    const safePadSec = (syncPlan.tailPadSec + 0.12).toFixed(3);
-
+  if (contiguousCheck.contiguous) {
+    // Fast single-pass linear stream for contiguous Original mode (avoids 80-way implicit split!)
+    const targetDurStr = contiguousCheck.targetDurationSec.toFixed(3);
     filterParts.push(
-      `[0:v]trim=start=${segStart}:end=${segEnd},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${probe.fps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${probe.width}:${probe.height}:force_original_aspect_ratio=decrease,pad=${probe.width}:${probe.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[v${i}]`
+      `[0:v]tpad=stop_mode=clone:stop_duration=1.5,fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[vconcat]`
     );
-    videoSegLabels.push(`[v${i}]`);
-
     if (audioMix.useOriginalAudio && probe.hasAudio) {
-      // Lock original audio segment duration frame-exact to the synced visual & narration clip
-      const origAudioTempo = buildAtempoFilterChain(1 / syncPlan.ptsScale);
       filterParts.push(
-        `[0:a]atrim=start=${segStart}:end=${segEnd},asetpts=PTS-STARTPTS,${origAudioTempo},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS[oa${i}]`
+        `[0:a]apad=pad_dur=1.5,atrim=0:${targetDurStr},asetpts=PTS-STARTPTS[origconcat]`
       );
-      origAudioSegLabels.push(`[oa${i}]`);
+      origAudioLabel = 'origconcat';
     }
-  });
+  } else {
+    // Trim, gentle setpts, pad buffer, fps, and exact duration trim for every matched scene interval
+    // so every visual clip locks frame-exact to the voiceover timeline with zero cumulative A/V drift
+    matchedItems.forEach(({ match, voiceItem }, i) => {
+      const syncPlan = computeVisualClipSyncPlan(
+        match.absStartSec,
+        match.absEndSec,
+        voiceItem.voiceDurationSec
+      );
+      const segStart = syncPlan.effectiveStartSec.toFixed(3);
+      const segEnd = syncPlan.effectiveEndSec.toFixed(3);
+      const targetDurStr = voiceItem.voiceDurationSec.toFixed(3);
+      const safePadSec = (syncPlan.tailPadSec + 0.12).toFixed(3);
 
-  // Concat visual segments
-  filterParts.push(
-    `${videoSegLabels.join('')}concat=n=${videoSegLabels.length}:v=1:a=0[vconcat]`
-  );
+      filterParts.push(
+        `[0:v]trim=start=${segStart}:end=${segEnd},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[v${i}]`
+      );
+      videoSegLabels.push(`[v${i}]`);
+
+      if (audioMix.useOriginalAudio && probe.hasAudio) {
+        // Lock original audio segment duration frame-exact to the synced visual & narration clip
+        const origAudioTempo = buildAtempoFilterChain(1 / syncPlan.ptsScale);
+        filterParts.push(
+          `[0:a]atrim=start=${segStart}:end=${segEnd},asetpts=PTS-STARTPTS,${origAudioTempo},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS[oa${i}]`
+        );
+        origAudioSegLabels.push(`[oa${i}]`);
+      }
+    });
+
+    // Concat visual segments
+    filterParts.push(
+      `${videoSegLabels.join('')}concat=n=${videoSegLabels.length}:v=1:a=0[vconcat]`
+    );
+  }
 
   let finalVideoLabel = '[vconcat]';
 
@@ -1119,8 +1145,8 @@ async function defaultRenderFinalVideo(params: {
 
   // Apply Aspect Ratio framing, Anti-Copyright effects, Color Shift, Watermark Blur & Timed Blurs BEFORE logos/subtitles
   const editPlan = buildOriginalRecapVideoEditFilters(
-    probe.width,
-    probe.height,
+    workDims.width,
+    workDims.height,
     editSettings,
     finalVideoLabel
   );
@@ -1165,9 +1191,8 @@ async function defaultRenderFinalVideo(params: {
     finalVideoLabel = '[vout]';
   }
 
-  // Concat original audio segments if preserved
-  let origAudioLabel: string | undefined;
-  if (audioMix.useOriginalAudio && probe.hasAudio && origAudioSegLabels.length > 0) {
+  // Concat original audio segments if preserved (non-contiguous mode)
+  if (!origAudioLabel && audioMix.useOriginalAudio && probe.hasAudio && origAudioSegLabels.length > 0) {
     filterParts.push(
       `${origAudioSegLabels.join('')}concat=n=${origAudioSegLabels.length}:v=0:a=1[origconcat]`
     );
@@ -1202,11 +1227,19 @@ async function defaultRenderFinalVideo(params: {
     '-c:v',
     'libx264',
     '-preset',
-    'medium',
+    'veryfast',
     '-crf',
-    '21',
+    '22',
+    '-maxrate',
+    '6M',
+    '-bufsize',
+    '12M',
     '-pix_fmt',
     'yuv420p',
+    '-threads',
+    '2',
+    '-max_muxing_queue_size',
+    '1024',
     '-c:a',
     'aac',
     '-ar',
@@ -1214,7 +1247,7 @@ async function defaultRenderFinalVideo(params: {
     '-ac',
     '2',
     '-b:a',
-    '192k',
+    '160k',
     '-movflags',
     '+faststart',
     '-shortest',
@@ -1223,7 +1256,7 @@ async function defaultRenderFinalVideo(params: {
 
   try {
     await execFileAsync('ffmpeg', ffmpegArgs, {
-      timeout: 300_000,
+      timeout: 900_000,
       maxBuffer: 24 * 1024 * 1024
     });
   } catch (err) {
