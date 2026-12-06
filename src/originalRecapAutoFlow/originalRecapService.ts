@@ -49,6 +49,8 @@ import {
   buildSubtitleTimeline,
   buildSubtitleAssText,
   resolveOriginalRecapVoiceSpec,
+  sanitizeTextForTtsRetry,
+  extractBase64AudioFromGeminiResponse,
   buildOriginalRecapVideoEditFilters,
   resolveSafeRenderOutputFps,
   resolveSafeWorkingDimensions,
@@ -702,6 +704,58 @@ function pcm16ToWav(pcmBuffer: Buffer, sampleRate = 24000, channels = 1): Buffer
   return Buffer.concat([header, pcmBuffer]);
 }
 
+async function synthesizeEdgeNeuralToWav(params: {
+  text: string;
+  edgeVoiceName: string;
+  destWavPath: string;
+  synthesizeEdgeNeuralMp3: (text: string, edgeVoiceName: string) => Promise<Buffer | null>;
+}): Promise<{ wavPath: string; durationSec: number } | null> {
+  const mp3Buf = await params.synthesizeEdgeNeuralMp3(params.text, params.edgeVoiceName);
+  if (!mp3Buf || mp3Buf.length <= 256) return null;
+
+  const tmpMp3Path = `${params.destWavPath}.edge.mp3`;
+  fs.writeFileSync(tmpMp3Path, mp3Buf);
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        tmpMp3Path,
+        '-af',
+        'silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
+        '-c:a',
+        'pcm_s16le',
+        params.destWavPath
+      ],
+      { timeout: 45_000 }
+    );
+    const edgeDur = await defaultProbeAudioDuration(params.destWavPath);
+    if (edgeDur > 0.1) {
+      return { wavPath: params.destWavPath, durationSec: edgeDur };
+    }
+  } catch {
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', tmpMp3Path, '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', params.destWavPath],
+      { timeout: 45_000 }
+    );
+    const fallbackEdgeDur = await defaultProbeAudioDuration(params.destWavPath);
+    if (fallbackEdgeDur > 0.1) {
+      return { wavPath: params.destWavPath, durationSec: fallbackEdgeDur };
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpMp3Path)) fs.unlinkSync(tmpMp3Path);
+    } catch {}
+  }
+  return null;
+}
+
 async function defaultSynthesizeSentenceVoiceover(params: {
   text: string;
   voiceId: string;
@@ -722,48 +776,14 @@ async function defaultSynthesizeSentenceVoiceover(params: {
     typeof params.synthesizeEdgeNeuralMp3 === 'function'
   ) {
     try {
-      const mp3Buf = await params.synthesizeEdgeNeuralMp3(params.text, voiceSpec.edgeVoiceName);
-      if (mp3Buf && mp3Buf.length > 256) {
-        const tmpMp3Path = `${params.destWavPath}.edge.mp3`;
-        fs.writeFileSync(tmpMp3Path, mp3Buf);
-        try {
-          await execFileAsync(
-            'ffmpeg',
-            [
-              '-y',
-              '-i',
-              tmpMp3Path,
-              '-af',
-              'silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,areverse',
-              '-ar',
-              '44100',
-              '-ac',
-              '2',
-              '-c:a',
-              'pcm_s16le',
-              params.destWavPath
-            ],
-            { timeout: 45_000 }
-          );
-          const edgeDur = await defaultProbeAudioDuration(params.destWavPath);
-          if (edgeDur > 0.1) {
-            return { wavPath: params.destWavPath, durationSec: edgeDur };
-          }
-        } catch {
-          await execFileAsync(
-            'ffmpeg',
-            ['-y', '-i', tmpMp3Path, '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', params.destWavPath],
-            { timeout: 45_000 }
-          );
-          const fallbackEdgeDur = await defaultProbeAudioDuration(params.destWavPath);
-          if (fallbackEdgeDur > 0.1) {
-            return { wavPath: params.destWavPath, durationSec: fallbackEdgeDur };
-          }
-        } finally {
-          try {
-            if (fs.existsSync(tmpMp3Path)) fs.unlinkSync(tmpMp3Path);
-          } catch {}
-        }
+      const edgeRes = await synthesizeEdgeNeuralToWav({
+        text: params.text,
+        edgeVoiceName: voiceSpec.edgeVoiceName,
+        destWavPath: params.destWavPath,
+        synthesizeEdgeNeuralMp3: params.synthesizeEdgeNeuralMp3
+      });
+      if (edgeRes) {
+        return edgeRes;
       }
     } catch (edgeErr) {
       console.warn(
@@ -777,66 +797,136 @@ async function defaultSynthesizeSentenceVoiceover(params: {
     ? voiceSpec.geminiVoiceName
     : 'Kore';
 
-  const response = await executeAcrossModelChain({
-    modelChain: [
-      GEMINI_TTS_MODEL,
-      GEMINI_TTS_FALLBACK_MODEL,
-      GEMINI_TTS_SECONDARY_FALLBACK_MODEL
-    ],
-    label: 'Stage 8 TTS Voiceover',
-    userGeminiApiKeys: params.userGeminiApiKeys,
-    allowAdminPool: params.allowAdminPool,
-    apiVersion: 'v1beta',
-    invokeForModel: async (ai, model) => {
-      const callTts = (includeSpeechMetadata: boolean) => {
-        const part = includeSpeechMetadata
-          ? {
-              text: params.text,
-              speechMetadata: {
-                style: `${params.narrationTone} ${params.targetLanguage} video recap narrator`
-              }
-            }
-          : { text: params.text };
-
-        return withTimeout(
-          ai.models.generateContent({
-            model,
-            contents: [
-              {
-                role: 'user',
-                parts: [part]
-              }
-            ],
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName }
+  let base64Audio: string | null = null;
+  let geminiTtsError: unknown = null;
+  try {
+    base64Audio = await executeAcrossModelChain({
+      modelChain: [
+        GEMINI_TTS_MODEL,
+        GEMINI_TTS_FALLBACK_MODEL,
+        GEMINI_TTS_SECONDARY_FALLBACK_MODEL
+      ],
+      label: 'Stage 8 TTS Voiceover',
+      userGeminiApiKeys: params.userGeminiApiKeys,
+      allowAdminPool: params.allowAdminPool,
+      apiVersion: 'v1beta',
+      invokeForModel: async (ai, model) => {
+        const callTts = (textToSpeak: string, includeSpeechMetadata: boolean) => {
+          const part = includeSpeechMetadata
+            ? {
+                text: textToSpeak,
+                speechMetadata: {
+                  style: `${params.narrationTone} ${params.targetLanguage} video recap narrator`
                 }
               }
-            }
-          }),
-          60_000,
-          `Gemini TTS sentence voiceover (${model})`
-        );
-      };
+            : { text: textToSpeak };
 
-      const supportsSpeechMetadata = model.startsWith('gemini-3.8-');
-      try {
-        return await callTts(supportsSpeechMetadata);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err || '');
-        if (supportsSpeechMetadata && msg.toLowerCase().includes('speechmetadata')) {
-          return await callTts(false);
+          return withTimeout(
+            ai.models.generateContent({
+              model,
+              contents: [
+                {
+                  role: 'user',
+                  parts: [part]
+                }
+              ],
+              config: {
+                responseModalities: [Modality.AUDIO],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName }
+                  }
+                }
+              }
+            }),
+            60_000,
+            `Gemini TTS sentence voiceover (${model})`
+          );
+        };
+
+        const supportsSpeechMetadata = model.startsWith('gemini-3.8-');
+        const cleanedText = sanitizeTextForTtsRetry(params.text);
+        const attempts: Array<{ text: string; includeMeta: boolean }> = [
+          { text: params.text, includeMeta: supportsSpeechMetadata }
+        ];
+        if (supportsSpeechMetadata || cleanedText !== params.text) {
+          attempts.push({ text: cleanedText, includeMeta: false });
         }
-        throw err;
+        attempts.push({
+          text: `Read the following narration aloud naturally: ${cleanedText}`,
+          includeMeta: false
+        });
+
+        let lastFinishReason: string | null = null;
+        for (let idx = 0; idx < attempts.length; idx++) {
+          const attempt = attempts[idx];
+          try {
+            const res = await callTts(attempt.text, attempt.includeMeta);
+            const extracted = extractBase64AudioFromGeminiResponse(res);
+            if (extracted.base64Audio) {
+              return extracted.base64Audio;
+            }
+            lastFinishReason = extracted.finishReason || lastFinishReason;
+            console.warn(
+              `[DirectorFlow TTS] Empty audio candidate from ${model} (attempt ${idx + 1}/${attempts.length}, finishReason=${extracted.finishReason || 'none'}); retrying...`
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err || '');
+            if (attempt.includeMeta && msg.toLowerCase().includes('speechmetadata')) {
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        throw new Error(
+          `TTS returned no audio data (model=${model}, finishReason=${lastFinishReason || 'empty'}).`
+        );
+      }
+    });
+  } catch (err) {
+    geminiTtsError = err;
+  }
+
+  // Final safety net: if ALL Gemini TTS models refused/returned empty audio on a single sentence
+  // (e.g. dramatic line hitting a strict empty candidate), synthesize that sentence via Edge Neural
+  // TTS (gender-matched) instead of failing the entire multi-sentence recap job!
+  if (!base64Audio) {
+    const errMsg = geminiTtsError instanceof Error ? geminiTtsError.message : String(geminiTtsError || '');
+    const isEmptyAudioFailure =
+      !geminiTtsError ||
+      errMsg.toLowerCase().includes('no audio data') ||
+      errMsg.toLowerCase().includes('invalid or zero duration');
+
+    if (
+      isEmptyAudioFailure &&
+      voiceSpec.edgeVoiceName &&
+      typeof params.synthesizeEdgeNeuralMp3 === 'function'
+    ) {
+      try {
+        console.warn(
+          `[DirectorFlow TTS] All Gemini TTS models returned empty audio for sentence; falling back to Edge Neural (${voiceSpec.edgeVoiceName}) so the job completes cleanly.`
+        );
+        const edgeFallback = await synthesizeEdgeNeuralToWav({
+          text: sanitizeTextForTtsRetry(params.text),
+          edgeVoiceName: voiceSpec.edgeVoiceName,
+          destWavPath: params.destWavPath,
+          synthesizeEdgeNeuralMp3: params.synthesizeEdgeNeuralMp3
+        });
+        if (edgeFallback) {
+          return edgeFallback;
+        }
+      } catch (edgeFallbackErr) {
+        console.warn(
+          `[DirectorFlow TTS] Edge Neural safety fallback failed:`,
+          edgeFallbackErr instanceof Error ? edgeFallbackErr.message : String(edgeFallbackErr)
+        );
       }
     }
-  });
 
-  const base64Audio = response.candidates?.[0]?.content?.parts?.find((p) => p?.inlineData?.data)
-    ?.inlineData?.data;
-  if (!base64Audio) {
+    if (geminiTtsError instanceof Error) {
+      throw geminiTtsError;
+    }
     throw new Error('TTS returned no audio data.');
   }
   const decoded = Buffer.from(base64Audio, 'base64');
@@ -868,6 +958,14 @@ async function defaultSynthesizeSentenceVoiceover(params: {
       ],
       { timeout: 45_000 }
     );
+    const trimmedDur = await defaultProbeAudioDuration(params.destWavPath);
+    if (trimmedDur <= 0.1) {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', rawTmpWav, '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', params.destWavPath],
+        { timeout: 45_000 }
+      );
+    }
   } catch {
     fs.writeFileSync(params.destWavPath, wavBuf);
   } finally {

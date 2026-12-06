@@ -668,11 +668,61 @@ export function resolveOriginalRecapVoiceSpec(
     };
   }
   const gem = GEMINI_VOICE_MAP[norm] || GEMINI_VOICE_MAP.kore;
+  const matchedOption = PRO_DIRECTOR_VOICE_OPTIONS.find(
+    (v) => v.id.toLowerCase() === norm || v.geminiVoice.toLowerCase() === norm
+  );
+  const isFemaleFallback = matchedOption?.genderLabel === 'Female';
   return {
     engine: 'gemini-tts',
     voiceGender: gem.voiceGender,
+    edgeVoiceName: resolveEdgeNeuralVoiceForLanguage(isFemaleFallback, targetLanguage),
     geminiVoiceName: gem.geminiVoiceName
   };
+}
+
+/**
+ * Cleans stray quotes, brackets, markdown markers, and control characters from a recap sentence
+ * when retrying Gemini TTS after an empty-audio candidate response.
+ */
+export function sanitizeTextForTtsRetry(text: string): string {
+  const cleaned = String(text || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[*_`~#|<>[\]{}]/g, ' ')
+    .replace(/["""''„‟«»]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || String(text || '').trim();
+}
+
+/**
+ * Extracts base64 audio bytes from any candidate/part in a Gemini TTS GenerateContentResponse
+ * and surfaces the first candidate's finishReason for diagnostics.
+ */
+export function extractBase64AudioFromGeminiResponse(response: {
+  candidates?: Array<{
+    finishReason?: string;
+    content?: {
+      parts?: Array<{
+        inlineData?: { data?: string; mimeType?: string };
+      }>;
+    };
+  }>;
+} | null | undefined): { base64Audio: string | null; finishReason: string | null } {
+  const candidates = Array.isArray(response?.candidates) ? response!.candidates! : [];
+  let finishReason: string | null = null;
+  for (const cand of candidates) {
+    if (!finishReason && cand?.finishReason) {
+      finishReason = String(cand.finishReason);
+    }
+    const parts = Array.isArray(cand?.content?.parts) ? cand.content!.parts! : [];
+    for (const part of parts) {
+      const data = part?.inlineData?.data;
+      if (typeof data === 'string' && data.trim().length > 0) {
+        return { base64Audio: data, finishReason };
+      }
+    }
+  }
+  return { base64Audio: null, finishReason };
 }
 
 export interface OriginalRecapVideoEditFilterPlan {

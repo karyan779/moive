@@ -1196,7 +1196,7 @@ test('Pro Director Flow merges all 10 Recap Studio voices, aspect/copyright filt
   const padGraph = padPlan.filterGraphParts.join(';');
   assert.ok(padGraph.includes('hflip'));
   assert.ok(padGraph.includes('noise=alls=7'));
-  assert.ok(padGraph.includes('boxblur=22:2'));
+  assert.ok(padGraph.includes('boxblur=6:2'));
   assert.ok(padGraph.includes('boxblur=18:2'));
   assert.equal(padPlan.outputLabel, '[vblurred]');
 

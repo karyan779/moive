@@ -151,10 +151,18 @@ export function isModelFallbackEligibleError(err: unknown): boolean {
       : typeof err === 'string'
         ? err
         : JSON.stringify(err || '');
+  const lower = raw.toLowerCase();
   const errInfo = isApiKeyQuotaOrLimitError(err);
   if (errInfo.isInvalidKey) return false;
   if (errInfo.shouldRotate) return true;
-  if (raw.includes('Admin Panel pool') && !raw.toLowerCase().includes('api_key_invalid')) {
+  if (raw.includes('Admin Panel pool') && !lower.includes('api_key_invalid')) {
+    return true;
+  }
+  if (
+    lower.includes('tts returned no audio data') ||
+    lower.includes('no audio data') ||
+    lower.includes('invalid or zero duration')
+  ) {
     return true;
   }
   return isTransientGeminiOverloadError(err) || isModelNotAvailableError(err);

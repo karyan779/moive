@@ -25,6 +25,7 @@ import { createOriginalRecapRouter } from './originalRecapRouter';
 import {
   PRO_DIRECTOR_ADMIN_POOL_EMAIL,
   isProDirectorAdminPoolEmail,
+  isModelFallbackEligibleError,
   executeOriginalRecapWithGeminiKeyPool
 } from './geminiKeyPoolRotator';
 import {
@@ -48,7 +49,10 @@ import {
   buildSubtitleTimeline,
   splitSubtitleTimelineItems,
   buildSubtitleAssText,
-  buildOriginalRecapVideoEditFilters
+  buildOriginalRecapVideoEditFilters,
+  resolveOriginalRecapVoiceSpec,
+  sanitizeTextForTtsRetry,
+  extractBase64AudioFromGeminiResponse
 } from './promptsAndRules';
 import {
   ORIGINAL_RECAP_WORK_DIR,
@@ -2678,6 +2682,59 @@ test('Step 12 render optimizer detects contiguous Original timeline, caps 4K/60f
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Gemini TTS empty-audio resilience: model fallback eligibility, text sanitization, candidate extraction, and gender-matched Edge fallback', () => {
+  // 1. Empty audio TTS errors must trigger automatic model-chain fallback without invalidating healthy keys
+  assert.equal(
+    isModelFallbackEligibleError(new Error('TTS returned no audio data (model=gemini-3.8-flash-lite-tts, finishReason=OTHER).')),
+    true
+  );
+  assert.equal(
+    isModelFallbackEligibleError(new Error('Synthesized voiceover WAV has invalid or zero duration.')),
+    true
+  );
+  assert.equal(
+    isModelFallbackEligibleError(new Error('API_KEY_INVALID: bad api key')),
+    false
+  );
+
+  // 2. Gemini voices still use gemini-tts primary engine, while carrying gender-matched Edge Neural fallback
+  const koreSpec = resolveOriginalRecapVoiceSpec('Kore', 'Burmese');
+  assert.equal(koreSpec.engine, 'gemini-tts');
+  assert.equal(koreSpec.geminiVoiceName, 'Kore');
+  assert.equal(koreSpec.edgeVoiceName, 'my-MM-ThihaNeural');
+
+  const aoedeSpec = resolveOriginalRecapVoiceSpec('Aoede', 'Burmese');
+  assert.equal(aoedeSpec.engine, 'gemini-tts');
+  assert.equal(aoedeSpec.geminiVoiceName, 'Aoede');
+  assert.equal(aoedeSpec.edgeVoiceName, 'my-MM-NilarNeural');
+
+  const enFemaleSpec = resolveOriginalRecapVoiceSpec('Leda', 'English');
+  assert.equal(enFemaleSpec.edgeVoiceName, 'en-US-AvaNeural');
+
+  // 3. Sanitizer strips markdown/quotes/control chars cleanly for retry
+  assert.equal(
+    sanitizeTextForTtsRetry('  "မင်း **သတိထား**!"\n\t[အရေးကြီး]  '),
+    'မင်း သတိထား ! အရေးကြီး'
+  );
+
+  // 4. Candidate extractor scans all candidates/parts and reports finishReason when empty
+  assert.deepEqual(
+    extractBase64AudioFromGeminiResponse({
+      candidates: [
+        { finishReason: 'OTHER', content: { parts: [{ inlineData: { data: '' } }] } },
+        { finishReason: 'STOP', content: { parts: [{ inlineData: { data: 'UklGRg==' } }] } }
+      ]
+    }),
+    { base64Audio: 'UklGRg==', finishReason: 'OTHER' }
+  );
+  assert.deepEqual(
+    extractBase64AudioFromGeminiResponse({
+      candidates: [{ finishReason: 'SAFETY', content: { parts: [] } }]
+    }),
+    { base64Audio: null, finishReason: 'SAFETY' }
+  );
 });
 
 
