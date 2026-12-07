@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { execFile, execFileSync } from 'child_process';
@@ -18,6 +19,9 @@ import {
   buildStage1SceneObserverPrompt,
   buildStage2MasterArchitectPrompt,
   buildStage4LeadScriptwriterPrompt,
+  planStage4ScriptChunks,
+  buildStage4ChunkScriptwriterPrompt,
+  mergeStage4ChunkSentences,
   buildStage5SentenceEditorPrompt,
   buildStage6SceneMatchPrompt,
   buildStage11SubtitleTranslatePrompt,
@@ -56,6 +60,8 @@ import {
   buildOriginalRecapVideoEditFilters,
   resolveSafeRenderOutputFps,
   resolveSafeWorkingDimensions,
+  resolveFfmpegRenderSpeedProfile,
+  buildDirectContiguousVideoFilter,
   isContiguousFullSourceTimeline,
   type OriginalRecapInput,
   type OriginalRecapEditSettings,
@@ -64,6 +70,7 @@ import {
   type AbsoluteSceneBeat,
   type SceneObserverOutput,
   type MasterStoryBlueprint,
+  type Stage4ScriptChunkPlan,
   type GeneratedSentenceItem,
   type SceneMatchResult,
   type SceneMatchItem,
@@ -538,11 +545,11 @@ async function defaultExtractVideoWindow(
       '-c:a',
       'aac',
       '-b:a',
-      '48k',
+      '64k',
       '-ac',
       '1',
       '-ar',
-      '16000',
+      '24000',
       '-movflags',
       '+faststart',
       destPath
@@ -1469,7 +1476,18 @@ async function defaultRenderFinalVideo(params: {
   // optional: bgm (looped)
   // optional: sfx
   // optional: watermark image overlay
-  const ffmpegArgs: string[] = ['-y', '-threads', '2'];
+  const renderSpeed = resolveFfmpegRenderSpeedProfile({
+    mode: 'single_pass',
+    cpuCount: os.cpus().length,
+    outputHD: editSettings?.outputHD
+  });
+  const ffmpegArgs: string[] = [
+    '-y',
+    '-threads',
+    String(renderSpeed.threads),
+    '-filter_complex_threads',
+    String(renderSpeed.filterThreads)
+  ];
   if (contiguousCheck.contiguous && contiguousCheck.startSec > 0.01) {
     ffmpegArgs.push('-ss', contiguousCheck.startSec.toFixed(3));
   }
@@ -1501,7 +1519,15 @@ async function defaultRenderFinalVideo(params: {
     // Fast single-pass linear stream for contiguous Original mode (avoids 80-way implicit split!)
     const targetDurStr = contiguousCheck.targetDurationSec.toFixed(3);
     filterParts.push(
-      `[0:v]tpad=stop_mode=clone:stop_duration=1.5,fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[vconcat]`
+      buildDirectContiguousVideoFilter({
+        safeFps,
+        targetDurationSec: contiguousCheck.targetDurationSec,
+        probeWidth: probe.width,
+        probeHeight: probe.height,
+        workWidth: workDims.width,
+        workHeight: workDims.height,
+        outputLabel: '[vconcat]'
+      })
     );
     if (audioMix.useOriginalAudio && probe.hasAudio) {
       filterParts.push(
@@ -1660,17 +1686,17 @@ async function defaultRenderFinalVideo(params: {
     '-c:v',
     'libx264',
     '-preset',
-    'veryfast',
+    renderSpeed.preset,
     '-crf',
-    '22',
+    renderSpeed.crf,
     '-maxrate',
-    '6M',
+    renderSpeed.maxrate,
     '-bufsize',
-    '12M',
+    renderSpeed.bufsize,
     '-pix_fmt',
     'yuv420p',
     '-threads',
-    '2',
+    String(renderSpeed.threads),
     '-max_muxing_queue_size',
     '1024',
     '-c:a',
@@ -1938,129 +1964,258 @@ export async function generateOriginalRecap(
       maxSentences: input.maxSentences
     });
 
-    const stage4Prompt = buildStage4LeadScriptwriterPrompt({
-      category: input.category,
-      customCategory: input.customCategory,
-      narrationTone: input.narrationTone,
-      scriptStyle: input.scriptStyle,
-      targetLength: input.targetLength,
+    const scriptChunks = planStage4ScriptChunks({
+      sourceDurationSec: probe.durationSec,
+      targetDurationSec: bounds.targetDurationSec,
       minSentences: bounds.minSentences,
       maxSentences: bounds.maxSentences,
-      targetDurationSec: bounds.targetDurationSec,
-      targetLanguage: input.targetLanguage,
-      sourceDurationSec: probe.durationSec,
-      masterSummary: blueprint.masterSummary,
-      chronologicalVisualBeats: observedBeatLogsText,
-      seriesContinuity: effectiveSeriesContinuity
+      beats: mergedBeats
     });
 
-    const rawScript = await callJsonWithRetry<{ sentences: unknown[] }>({
-      label: 'Stage 4 Lead Recap Scriptwriter',
-      initialPrompt: stage4Prompt,
-      invoke: (p) => generateJsonText(p, aiTimeoutMs),
-      validate: (parsed) => {
-        if (!Array.isArray(parsed?.sentences) || parsed.sentences.length === 0) {
-          throw new Error('Lead Recap Scriptwriter returned missing sentences.');
+    let sentences: GeneratedSentenceItem[] | null = null;
+    let usedChunkedStage4 = false;
+
+    if (scriptChunks.length >= 2) {
+      const chunkOutputs: Array<{
+        chunk: Stage4ScriptChunkPlan;
+        sentences: GeneratedSentenceItem[];
+      }> = [];
+      let previousChunkTailSentences: string[] = [];
+      let chunkedFailed = false;
+
+      for (const chunk of scriptChunks) {
+        updateStage(
+          5,
+          'running',
+          `Writing script chunk ${chunk.chunkIndex}/${chunk.totalChunks} (${Math.floor(chunk.startSec / 60)}:${String(Math.floor(chunk.startSec % 60)).padStart(2, '0')}–${Math.floor(chunk.endSec / 60)}:${String(Math.floor(chunk.endSec % 60)).padStart(2, '0')})...`
+        );
+        const chunkPrompt = buildStage4ChunkScriptwriterPrompt({
+          category: input.category,
+          customCategory: input.customCategory,
+          narrationTone: input.narrationTone,
+          scriptStyle: input.scriptStyle,
+          targetLength: input.targetLength,
+          targetLanguage: input.targetLanguage,
+          sourceDurationSec: probe.durationSec,
+          masterSummary: blueprint.masterSummary,
+          chunk,
+          previousChunkTailSentences,
+          seriesContinuity: effectiveSeriesContinuity
+        });
+
+        try {
+          const rawChunk = await callJsonWithRetry<{ sentences: unknown[] }>({
+            label: `Stage 4 Chunked Scriptwriter #${chunk.chunkIndex}/${chunk.totalChunks}`,
+            initialPrompt: chunkPrompt,
+            invoke: (p) => generateJsonText(p, aiTimeoutMs),
+            validate: (parsed) => {
+              if (!Array.isArray(parsed?.sentences) || parsed.sentences.length === 0) {
+                throw new Error(
+                  `Chunked Scriptwriter #${chunk.chunkIndex}/${chunk.totalChunks} returned missing sentences.`
+                );
+              }
+              return parsed;
+            },
+            warnings
+          });
+
+          let validatedChunk = validateGeneratedSentences(
+            rawChunk,
+            probe.durationSec,
+            input.targetLanguage
+          );
+          warnings.push(...validatedChunk.warnings);
+
+          const chunkExpandThreshold = Math.max(3, Math.floor(chunk.minSentences * 0.65));
+          if (
+            input.minSentences === undefined &&
+            validatedChunk.sentences.length < chunkExpandThreshold
+          ) {
+            try {
+              const expandChunkPrompt = `${chunkPrompt}
+
+CRITICAL CHUNK EXPANSION REVISION (Chunk ${chunk.chunkIndex}/${chunk.totalChunks}):
+Your draft only had ${validatedChunk.sentences.length} sentences for ${chunk.startSec.toFixed(1)}s–${chunk.endSec.toFixed(1)}s, which skips important dialogue/scenes.
+Rewrite THIS chunk only with strictly ${chunk.minSentences} to ${chunk.maxSentences} concise spoken sentences covering every visual and spoken dialogue beat inside ${chunk.startSec.toFixed(1)}s–${chunk.endSec.toFixed(1)}s.`;
+              const expRaw = await generateJsonText(expandChunkPrompt, aiTimeoutMs);
+              const expParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(expRaw);
+              if (
+                Array.isArray(expParsed?.sentences) &&
+                expParsed.sentences.length > validatedChunk.sentences.length
+              ) {
+                const expVal = validateGeneratedSentences(
+                  expParsed,
+                  probe.durationSec,
+                  input.targetLanguage
+                );
+                if (expVal.sentences.length > validatedChunk.sentences.length) {
+                  validatedChunk = expVal;
+                  warnings.push(...expVal.warnings);
+                }
+              }
+            } catch {
+              // Keep initial chunk sentences if expansion fails
+            }
+          }
+
+          chunkOutputs.push({ chunk, sentences: validatedChunk.sentences });
+          previousChunkTailSentences = validatedChunk.sentences.slice(-3).map((s) => s.text);
+        } catch (chunkErr) {
+          warnings.push(
+            `Chunked Scriptwriter #${chunk.chunkIndex}/${chunk.totalChunks} failed (${chunkErr instanceof Error ? chunkErr.message : String(chunkErr)}); falling back to single-pass scriptwriter.`
+          );
+          chunkedFailed = true;
+          break;
         }
-        return parsed;
-      },
-      warnings
-    });
+      }
 
-    let validatedScript = validateGeneratedSentences(
-      rawScript,
-      probe.durationSec,
-      input.targetLanguage
-    );
-    warnings.push(...validatedScript.warnings);
+      if (!chunkedFailed && chunkOutputs.length === scriptChunks.length) {
+        const mergedChunkSentences = mergeStage4ChunkSentences(chunkOutputs, probe.durationSec);
+        if (mergedChunkSentences.length > 0) {
+          const budgeted = enforceTargetSentenceBudget(
+            mergedChunkSentences,
+            bounds,
+            input.targetLanguage
+          );
+          if (budgeted.trimmed) {
+            warnings.push(
+              `Target Length (${Math.round(bounds.targetDurationSec)}s) guard condensed chunked script from ${mergedChunkSentences.length} sentences (~${Math.round(budgeted.estimatedSecBefore)}s) to ${budgeted.sentences.length} sentences (~${Math.round(budgeted.estimatedSecAfter)}s).`
+            );
+          }
+          sentences = budgeted.sentences;
+          usedChunkedStage4 = true;
+        }
+      }
+    }
 
     const isOriginalMode = isOriginalTargetLength(input.targetLength);
 
-    // If AI over-generated beyond Target Length budget, run one focused AI Condense Revision.
-    // In Original mode, if AI under-generated (<80% of full original video duration), run one focused Expansion Revision.
-    const initialEstSec = validatedScript.sentences.reduce(
-      (sum, s) => sum + estimateSpeechDurationSec(s.text, input.targetLanguage),
-      0
-    );
-    if (
-      validatedScript.sentences.length > bounds.maxSentences ||
-      initialEstSec > bounds.targetDurationSec * 1.15
-    ) {
-      try {
-        const condensePrompt = `${stage4Prompt}
+    if (!sentences) {
+      const stage4Prompt = buildStage4LeadScriptwriterPrompt({
+        category: input.category,
+        customCategory: input.customCategory,
+        narrationTone: input.narrationTone,
+        scriptStyle: input.scriptStyle,
+        targetLength: input.targetLength,
+        minSentences: bounds.minSentences,
+        maxSentences: bounds.maxSentences,
+        targetDurationSec: bounds.targetDurationSec,
+        targetLanguage: input.targetLanguage,
+        sourceDurationSec: probe.durationSec,
+        masterSummary: blueprint.masterSummary,
+        chronologicalVisualBeats: observedBeatLogsText,
+        seriesContinuity: effectiveSeriesContinuity
+      });
+
+      const rawScript = await callJsonWithRetry<{ sentences: unknown[] }>({
+        label: 'Stage 4 Lead Recap Scriptwriter',
+        initialPrompt: stage4Prompt,
+        invoke: (p) => generateJsonText(p, aiTimeoutMs),
+        validate: (parsed) => {
+          if (!Array.isArray(parsed?.sentences) || parsed.sentences.length === 0) {
+            throw new Error('Lead Recap Scriptwriter returned missing sentences.');
+          }
+          return parsed;
+        },
+        warnings
+      });
+
+      let validatedScript = validateGeneratedSentences(
+        rawScript,
+        probe.durationSec,
+        input.targetLanguage
+      );
+      warnings.push(...validatedScript.warnings);
+
+      // If AI over-generated beyond Target Length budget, run one focused AI Condense Revision.
+      // In Original mode, if AI under-generated (<80% of full original video duration), run one focused Expansion Revision.
+      const initialEstSec = validatedScript.sentences.reduce(
+        (sum, s) => sum + estimateSpeechDurationSec(s.text, input.targetLanguage),
+        0
+      );
+      if (
+        validatedScript.sentences.length > bounds.maxSentences ||
+        initialEstSec > bounds.targetDurationSec * 1.15
+      ) {
+        try {
+          const condensePrompt = `${stage4Prompt}
 
 CRITICAL TARGET LENGTH CONDENSE REVISION:
 Your previous draft had ${validatedScript.sentences.length} sentences (~${Math.round(initialEstSec)}s), which is TOO LONG for the strict Target Length of ${Math.round(bounds.targetDurationSec)}s.
 Rewrite a tighter, punchier chronological recap covering the full beginning-to-end story in strictly ${bounds.minSentences} to ${bounds.maxSentences} concise sentences (~${Math.round(bounds.targetDurationSec)}s total spoken duration).`;
-        const condensedRaw = await generateJsonText(condensePrompt, aiTimeoutMs);
-        const condensedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(condensedRaw);
-        if (Array.isArray(condensedParsed?.sentences) && condensedParsed.sentences.length > 0) {
-          const condensedVal = validateGeneratedSentences(
-            condensedParsed,
-            probe.durationSec,
-            input.targetLanguage
-          );
-          const condensedEst = condensedVal.sentences.reduce(
-            (sum, s) => sum + estimateSpeechDurationSec(s.text, input.targetLanguage),
-            0
-          );
-          if (condensedVal.sentences.length >= 2 && condensedEst < initialEstSec) {
-            validatedScript = condensedVal;
-            warnings.push(...condensedVal.warnings);
+          const condensedRaw = await generateJsonText(condensePrompt, aiTimeoutMs);
+          const condensedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(condensedRaw);
+          if (Array.isArray(condensedParsed?.sentences) && condensedParsed.sentences.length > 0) {
+            const condensedVal = validateGeneratedSentences(
+              condensedParsed,
+              probe.durationSec,
+              input.targetLanguage
+            );
+            const condensedEst = condensedVal.sentences.reduce(
+              (sum, s) => sum + estimateSpeechDurationSec(s.text, input.targetLanguage),
+              0
+            );
+            if (condensedVal.sentences.length >= 2 && condensedEst < initialEstSec) {
+              validatedScript = condensedVal;
+              warnings.push(...condensedVal.warnings);
+            }
           }
+        } catch {
+          // Fall through to deterministic budget guard below
         }
-      } catch {
-        // Fall through to deterministic budget guard below
-      }
-    } else if (
-      isOriginalMode &&
-      input.minSentences === undefined &&
-      (validatedScript.sentences.length < Math.floor(bounds.minSentences * 0.88) ||
-        initialEstSec < bounds.targetDurationSec * 0.8)
-    ) {
-      try {
-        const expandPrompt = `${stage4Prompt}
+      } else if (
+        isOriginalMode &&
+        input.minSentences === undefined &&
+        (validatedScript.sentences.length < Math.floor(bounds.minSentences * 0.88) ||
+          initialEstSec < bounds.targetDurationSec * 0.8)
+      ) {
+        try {
+          const expandPrompt = `${stage4Prompt}
 
 CRITICAL ORIGINAL FULL-DURATION EXPANSION REVISION:
 Your previous draft only had ${validatedScript.sentences.length} sentences (~${Math.round(initialEstSec)}s), which is TOO SHORT for Original full-length mode (${probe.durationSec.toFixed(1)}s).
 Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFixed(1)}s video from 0.0s to the final second in strictly ${bounds.minSentences} to ${bounds.maxSentences} natural spoken sentences (~${Math.round(bounds.targetDurationSec)}s total spoken duration).`;
-        const expandedRaw = await generateJsonText(expandPrompt, aiTimeoutMs);
-        const expandedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(expandedRaw);
-        if (
-          Array.isArray(expandedParsed?.sentences) &&
-          expandedParsed.sentences.length > validatedScript.sentences.length
-        ) {
-          const expandedVal = validateGeneratedSentences(
-            expandedParsed,
-            probe.durationSec,
-            input.targetLanguage
-          );
-          if (expandedVal.sentences.length > validatedScript.sentences.length) {
-            validatedScript = expandedVal;
-            warnings.push(...expandedVal.warnings);
+          const expandedRaw = await generateJsonText(expandPrompt, aiTimeoutMs);
+          const expandedParsed = parseStrictJsonResponse<{ sentences: unknown[] }>(expandedRaw);
+          if (
+            Array.isArray(expandedParsed?.sentences) &&
+            expandedParsed.sentences.length > validatedScript.sentences.length
+          ) {
+            const expandedVal = validateGeneratedSentences(
+              expandedParsed,
+              probe.durationSec,
+              input.targetLanguage
+            );
+            if (expandedVal.sentences.length > validatedScript.sentences.length) {
+              validatedScript = expandedVal;
+              warnings.push(...expandedVal.warnings);
+            }
           }
+        } catch {
+          // Keep initial validated sentences if expansion pass fails
         }
-      } catch {
-        // Keep initial validated sentences if expansion pass fails
       }
+
+      // Hard deterministic Target Length guard (always preserves opening & ending across full story arc)
+      const budgeted = enforceTargetSentenceBudget(
+        validatedScript.sentences,
+        bounds,
+        input.targetLanguage
+      );
+      if (budgeted.trimmed) {
+        warnings.push(
+          `Target Length (${Math.round(bounds.targetDurationSec)}s) guard condensed script from ${validatedScript.sentences.length} sentences (~${Math.round(budgeted.estimatedSecBefore)}s) to ${budgeted.sentences.length} sentences (~${Math.round(budgeted.estimatedSecAfter)}s).`
+        );
+      }
+      sentences = budgeted.sentences;
     }
 
-    // Hard deterministic Target Length guard (always preserves opening & ending across full story arc)
-    const budgeted = enforceTargetSentenceBudget(
-      validatedScript.sentences,
-      bounds,
-      input.targetLanguage
-    );
-    if (budgeted.trimmed) {
-      warnings.push(
-        `Target Length (${Math.round(bounds.targetDurationSec)}s) guard condensed script from ${validatedScript.sentences.length} sentences (~${Math.round(budgeted.estimatedSecBefore)}s) to ${budgeted.sentences.length} sentences (~${Math.round(budgeted.estimatedSecAfter)}s).`
-      );
-    }
-    const sentences: GeneratedSentenceItem[] = budgeted.sentences;
     updateStage(
       5,
       'completed',
-      `Generated ${sentences.length} chronological sentences (Target: ${Math.round(bounds.targetDurationSec)}s).`
+      usedChunkedStage4
+        ? `Generated ${sentences.length} chronological sentences across ${scriptChunks.length} focused chunks (Target: ${Math.round(bounds.targetDurationSec)}s).`
+        : `Generated ${sentences.length} chronological sentences (Target: ${Math.round(bounds.targetDurationSec)}s).`
     );
 
     // ------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 import express from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
@@ -15,6 +16,7 @@ import {
   buildAudioMixFilterGraph,
   buildSubtitleTimeline,
   buildOriginalRecapResizeExportPlan,
+  resolveFfmpegRenderSpeedProfile,
   resolveOriginalRecapVoiceSpec,
   sanitizeSeriesContinuityContext,
   type FlowStageStatus,
@@ -1102,13 +1104,19 @@ export function createOriginalRecapRouter(
     outputLabel: string;
   }): Promise<void> => {
     const tmpDestPath = `${params.destFilePath}.${crypto.randomBytes(3).toString('hex')}.part.mp4`;
+    const resizeSpeed = resolveFfmpegRenderSpeedProfile({
+      mode: 'resize_export',
+      cpuCount: os.cpus().length
+    });
     try {
       await execFileAsync(
         'ffmpeg',
         [
           '-y',
           '-threads',
-          '2',
+          String(resizeSpeed.threads),
+          '-filter_complex_threads',
+          String(resizeSpeed.filterThreads),
           '-i',
           params.sourceFilePath,
           '-filter_complex',
@@ -1120,13 +1128,17 @@ export function createOriginalRecapRouter(
           '-c:v',
           'libx264',
           '-preset',
-          'veryfast',
+          resizeSpeed.preset,
           '-crf',
-          '21',
+          resizeSpeed.crf,
+          '-maxrate',
+          resizeSpeed.maxrate,
+          '-bufsize',
+          resizeSpeed.bufsize,
           '-pix_fmt',
           'yuv420p',
           '-threads',
-          '2',
+          String(resizeSpeed.threads),
           '-max_muxing_queue_size',
           '1024',
           '-c:a',

@@ -41,8 +41,12 @@ import {
   buildSeriesContinuityFromCompletedResult,
   sanitizeSeriesContinuityContext,
   buildSeriesContinuityPromptBlock,
+  buildStage1SceneObserverPrompt,
   buildStage2MasterArchitectPrompt,
   buildStage4LeadScriptwriterPrompt,
+  planStage4ScriptChunks,
+  buildStage4ChunkScriptwriterPrompt,
+  mergeStage4ChunkSentences,
   buildStage5SentenceEditorPrompt,
   isOriginalTargetLength,
   buildOriginalFullDurationPlan,
@@ -62,6 +66,8 @@ import {
   splitSubtitleTimelineItems,
   buildSubtitleAssText,
   buildOriginalRecapVideoEditFilters,
+  resolveFfmpegRenderSpeedProfile,
+  buildDirectContiguousVideoFilter,
   resolveOriginalRecapVoiceSpec,
   sanitizeTextForTtsRetry,
   extractBase64AudioFromGeminiResponse
@@ -2830,6 +2836,268 @@ test('Admin key rotator isolates TTS 10/day quota per-model without poisoning te
   }
 });
 
+test('Stage 1 dense dialogue capture + Chunked Stage 4 planner, prompt builder, and merger cover 6-minute (360s) videos without skipping middle scenes', () => {
+  // 1) Upgraded Stage 1 prompt demands dense 3-8s beats and explicit spoken dialogue/subtitle capture
+  const s1Prompt = buildStage1SceneObserverPrompt({
+    category: 'Movie / Series',
+    agentNumber: 2,
+    totalAgents: 4,
+    clipDurationSec: 90
+  });
+  assert.ok(s1Prompt.includes('3 to 8 seconds'), 'Stage 1 should enforce dense 3-8s beats');
+  assert.ok(s1Prompt.includes('DIALOGUE & SUBTITLE CAPTURE'), 'Stage 1 should enforce dialogue/subtitle capture');
+
+  // 2) Short/medium videos (< 165s) remain on crisp single-pass Stage 4
+  const shortBeats = Array.from({ length: 15 }, (_, i) => ({
+    relStartSec: i * 6,
+    relEndSec: (i + 1) * 6,
+    absStartSec: i * 6,
+    absEndSec: (i + 1) * 6,
+    visualAction: `Short beat ${i + 1}`,
+    dialogueOrSound: `Dialogue line ${i + 1}`,
+    importance: 'high' as const,
+    agentNumber: 1
+  }));
+  const shortChunks = planStage4ScriptChunks({
+    sourceDurationSec: 90,
+    targetDurationSec: 90,
+    minSentences: 18,
+    maxSentences: 24,
+    beats: shortBeats
+  });
+  assert.equal(shortChunks.length, 0, '90s video must stay single-pass');
+
+  // 3) 6-minute (360s) video with 60 dense beats splits into 4 chronological chunks covering 100% of beats
+  const bounds360 = resolveSentenceBounds({
+    targetLength: 'Original',
+    sourceDurationSec: 360
+  });
+  const beats360 = Array.from({ length: 60 }, (_, i) => ({
+    relStartSec: (i * 6) % 90,
+    relEndSec: ((i * 6) % 90) + 6,
+    absStartSec: i * 6,
+    absEndSec: (i + 1) * 6,
+    visualAction: `Scene action at ${i * 6}s`,
+    dialogueOrSound: `Character speaks important reveal #${i + 1}`,
+    importance: 'high' as const,
+    agentNumber: Math.floor(i / 15) + 1
+  }));
+  const chunks = planStage4ScriptChunks({
+    sourceDurationSec: 360,
+    targetDurationSec: bounds360.targetDurationSec,
+    minSentences: bounds360.minSentences,
+    maxSentences: bounds360.maxSentences,
+    beats: beats360
+  });
+  assert.equal(chunks.length, 4, `Expected 4 focused chunks for 360s video, got ${chunks.length}`);
+  assert.equal(chunks[0].startSec, 0);
+  assert.equal(chunks[chunks.length - 1].endSec, 360);
+  assert.equal(
+    chunks.reduce((sum, c) => sum + c.beats.length, 0),
+    60,
+    'Every observed beat must be assigned to a chunk'
+  );
+  const sumMin = chunks.reduce((sum, c) => sum + c.minSentences, 0);
+  const sumMax = chunks.reduce((sum, c) => sum + c.maxSentences, 0);
+  assert.equal(sumMin, bounds360.minSentences);
+  assert.equal(sumMax, bounds360.maxSentences);
+
+  // 4) Chunk prompts enforce rolling tail continuity on Chunk 2+ without re-intro
+  const p1 = buildStage4ChunkScriptwriterPrompt({
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    targetLength: 'Original',
+    targetLanguage: 'Burmese',
+    sourceDurationSec: 360,
+    masterSummary: 'Full 6-minute thriller plot.',
+    chunk: chunks[0]
+  });
+  assert.ok(p1.includes('CHUNK 1/4'));
+  assert.ok(!p1.includes('PREVIOUS CHUNK ENDING LINES'));
+
+  const p2 = buildStage4ChunkScriptwriterPrompt({
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    targetLength: 'Original',
+    targetLanguage: 'Burmese',
+    sourceDurationSec: 360,
+    masterSummary: 'Full 6-minute thriller plot.',
+    chunk: chunks[1],
+    previousChunkTailSentences: ['မင်းသားက အခန်းတံခါးကို ဆွဲဖွင့်လိုက်ပါတယ်။']
+  });
+  assert.ok(p2.includes('CHUNK 2/4'));
+  assert.ok(p2.includes('PREVIOUS CHUNK ENDING LINES'));
+  assert.ok(p2.includes('မင်းသားက အခန်းတံခါးကို ဆွဲဖွင့်လိုက်ပါတယ်။'));
+  assert.ok(p2.includes('ZERO re-intro'));
+
+  // 5) mergeStage4ChunkSentences re-indexes 1..N, clamps refSec inside chunk bounds, and dedups boundary repeats
+  const merged = mergeStage4ChunkSentences(
+    [
+      {
+        chunk: chunks[0],
+        sentences: [
+          { index: 1, text: 'အပိုင်းတစ် စတင်လိုက်ပါတယ်။', refSec: 5, visualHint: 'Intro' },
+          { index: 2, text: 'တံခါးဖွင့်လိုက်ပါတယ်။', refSec: 88, visualHint: 'Door' }
+        ]
+      },
+      {
+        chunk: chunks[1],
+        sentences: [
+          // Duplicate boundary repeat should be removed
+          { index: 1, text: 'တံခါးဖွင့်လိုက်ပါတယ်။', refSec: 91, visualHint: 'Door dup' },
+          // Out-of-bounds refSec (50s < 90s) should clamp to chunk startSec (90s)
+          { index: 2, text: 'အခန်းထဲက လျှို့ဝှက်ချက်ကို တွေ့သွားပါတယ်။', refSec: 50, visualHint: 'Reveal' }
+        ]
+      }
+    ],
+    360
+  );
+  assert.equal(merged.length, 3);
+  assert.deepEqual(
+    merged.map((s) => s.index),
+    [1, 2, 3]
+  );
+  assert.equal(merged[2].refSec, chunks[1].startSec);
+});
+
+test('End-to-end 6-minute (360s) Original worker pipeline runs Chunked Stage 4 sequentially with rolling tail continuity and full middle-scene coverage', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttak-chunked-stage4-e2e-'));
+  const fakeVideo = path.join(tmpDir, 'movie_6min.mp4');
+  fs.writeFileSync(fakeVideo, 'fake-6min-mp4');
+
+  const seenChunkPrompts: string[] = [];
+  const stage5Logs: string[] = [];
+
+  try {
+    const res = await runOriginalRecapWorkers({
+      jobId: 'chunked_stage4_6min_test',
+      videoInput: fakeVideo,
+      category: 'Movie / Series',
+      narrationTone: 'Dramatic',
+      scriptStyle: 'Storytelling',
+      targetLength: 'Original',
+      targetDurationSec: 360,
+      targetLanguage: 'Burmese',
+      voiceConfig: {
+        voiceId: 'my-MM-ThihaNeural',
+        ttsEngine: 'EDGE_TTS'
+      },
+      onStagesProgress: (stages) => {
+        const s5 = stages[4];
+        if (s5?.detail) stage5Logs.push(s5.detail);
+      },
+      adapters: {
+        resolveVideoPath: async () => fakeVideo,
+        resolveOptionalAudioPath: async () => null,
+        probeVideo: async () => ({
+          durationSec: 360,
+          width: 720,
+          height: 1280,
+          fps: 24,
+          hasAudio: true
+        }),
+        extractVideoWindow: async (_src, _w, dest) => {
+          fs.writeFileSync(dest, 'win');
+          return dest;
+        },
+        detectShotCuts: async () => [0, 15, 30, 45, 60, 75, 90],
+        generateJsonWithVideo: async (prompt) => {
+          if (prompt.includes('Scene Observer')) {
+            // Return 15 dense 6s dialogue-rich beats per 90s window (60 beats total)
+            return JSON.stringify({
+              summary: 'Dense dialogue window.',
+              beats: Array.from({ length: 15 }, (_, i) => ({
+                relStartSec: i * 6,
+                relEndSec: (i + 1) * 6,
+                visualAction: `Action shot #${i + 1}`,
+                dialogueOrSound: `Character reveals clue #${i + 1} during conversation`,
+                importance: 'high'
+              }))
+            });
+          }
+          return JSON.stringify({ matches: [] });
+        },
+        generateJsonText: async (prompt) => {
+          if (prompt.includes('Master Story Architect')) {
+            return JSON.stringify({
+              suggestedTitle: '၆ မိနစ် ဇာတ်လမ်းအပြည့်',
+              masterSummary: 'Complete 6-minute thriller with tense middle confrontations.'
+            });
+          }
+          const chunkMatch = prompt.match(/writing CHUNK (\d+)\/(\d+)/);
+          if (chunkMatch) {
+            seenChunkPrompts.push(prompt);
+            const chunkIdx = Number(chunkMatch[1]);
+            const winMatch = prompt.match(/CHUNK WINDOW:\s*([0-9.]+)s to ([0-9.]+)s/);
+            const winStart = winMatch ? Number(winMatch[1]) : (chunkIdx - 1) * 90;
+            const winEnd = winMatch ? Number(winMatch[2]) : chunkIdx * 90;
+            const count = 19; // 4 * 19 = 76 sentences cleanly inside 360s bounds
+            const span = Math.max(1, winEnd - winStart);
+            return JSON.stringify({
+              sentences: Array.from({ length: count }, (_, i) => ({
+                index: i + 1,
+                text: `အပိုင်း ${chunkIdx} စကားပြော ${i + 1} မှာ ဇာတ်ကောင်က အရေးကြီးအချက်ကို ပြောပြလိုက်ပါတယ်။`,
+                refSec: Number((winStart + ((i + 0.5) * span) / count).toFixed(2)),
+                visualHint: `Chunk ${chunkIdx} beat ${i + 1}`
+              }))
+            });
+          }
+          if (prompt.includes('Original Recap Script Editor')) {
+            const curMatch = prompt.match(/CURRENT SENTENCE:\s*\n"([^"]+)"/);
+            return JSON.stringify({
+              text: curMatch ? curMatch[1] : 'ဇာတ်ကောင်က ရှေ့ဆက်လှုပ်ရှားသွားပါတယ်။'
+            });
+          }
+          return JSON.stringify({ matches: [] });
+        },
+        synthesizeSentenceVoiceover: async ({ destWavPath }) => {
+          fs.writeFileSync(destWavPath, 'wav');
+          return { wavPath: destWavPath, durationSec: 4.5 };
+        },
+        applyTempoToAudio: async (_inWav, outWav) => {
+          fs.writeFileSync(outWav, 'wav');
+          return { wavPath: outWav, durationSec: 4.7 };
+        },
+        assembleVoiceoverMaster: async (_clips, outWav) => {
+          fs.writeFileSync(outWav, 'master');
+          return { wavPath: outWav, durationSec: 360 };
+        },
+        renderFinalVideo: async ({ outputVideoPath }) => {
+          fs.writeFileSync(outputVideoPath, 'mp4');
+          return outputVideoPath;
+        }
+      }
+    });
+
+    assert.equal(res.success, true, `Expected 6-minute worker pipeline success, got error: ${res.errors.join('; ')}`);
+    assert.equal(seenChunkPrompts.length, 4, `Expected 4 sequential Stage 4 chunk prompts, got ${seenChunkPrompts.length}`);
+
+    // Verify rolling tail continuity: Chunk 2 gets Chunk 1's last sentence, Chunk 3 gets Chunk 2's, Chunk 4 gets Chunk 3's
+    assert.ok(seenChunkPrompts[1].includes('အပိုင်း 1 စကားပြော 19'), 'Chunk 2 must bridge from Chunk 1 last sentence');
+    assert.ok(seenChunkPrompts[2].includes('အပိုင်း 2 စကားပြော 19'), 'Chunk 3 must bridge from Chunk 2 last sentence');
+    assert.ok(seenChunkPrompts[3].includes('အပိုင်း 3 စကားပြော 19'), 'Chunk 4 must bridge from Chunk 3 last sentence');
+
+    // Verify full beginning-to-end coverage with dense middle coverage (90s..270s)
+    assert.ok(res.sentences.length >= 65, `Expected full 6-minute script (>=65 sentences), got ${res.sentences.length}`);
+    assert.ok(res.sentences[0].refSec < 15, `Opening should start near 0s, got ${res.sentences[0].refSec}s`);
+    assert.ok(
+      res.sentences[res.sentences.length - 1].refSec > 345,
+      `Ending should reach near 360s, got ${res.sentences[res.sentences.length - 1].refSec}s`
+    );
+    const middleCount = res.sentences.filter((s) => s.refSec >= 90 && s.refSec <= 270).length;
+    assert.ok(middleCount >= 30, `Middle 90s-270s must not be skipped (got ${middleCount} sentences)`);
+    assert.ok(
+      stage5Logs.some((log) => log.includes('across 4 focused chunks')),
+      `Expected Stage 5 completion log to report 4 focused chunks, saw: ${stage5Logs.join(' | ')}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 test('All 12 Free No-API-Key voices route to EDGE_TTS in validateVoiceConfigForWorker with gender-matched Edge voices', () => {
   const freeIds = [
     'male',
@@ -3085,6 +3353,380 @@ test('Gemini Pro TTS key rotator distinguishes short RPM burst vs daily RPD and 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Stage 1 dense dialogue capture + Chunked Stage 4 planner, prompt builder, and merger cover 6-minute (360s) videos without skipping middle scenes', () => {
+  // 1) Upgraded Stage 1 prompt demands dense 3-8s beats and explicit spoken dialogue/subtitle capture
+  const s1Prompt = buildStage1SceneObserverPrompt({
+    category: 'Movie / Series',
+    agentNumber: 2,
+    totalAgents: 4,
+    clipDurationSec: 90
+  });
+  assert.ok(s1Prompt.includes('3 to 8 seconds'), 'Stage 1 should enforce dense 3-8s beats');
+  assert.ok(s1Prompt.includes('DIALOGUE & SUBTITLE CAPTURE'), 'Stage 1 should enforce dialogue/subtitle capture');
+
+  // 2) Short/medium videos (< 165s) remain on crisp single-pass Stage 4
+  const shortBeats = Array.from({ length: 15 }, (_, i) => ({
+    relStartSec: i * 6,
+    relEndSec: (i + 1) * 6,
+    absStartSec: i * 6,
+    absEndSec: (i + 1) * 6,
+    visualAction: `Short beat ${i + 1}`,
+    dialogueOrSound: `Dialogue line ${i + 1}`,
+    importance: 'high' as const,
+    agentNumber: 1
+  }));
+  const shortChunks = planStage4ScriptChunks({
+    sourceDurationSec: 90,
+    targetDurationSec: 90,
+    minSentences: 18,
+    maxSentences: 24,
+    beats: shortBeats
+  });
+  assert.equal(shortChunks.length, 0, '90s video must stay single-pass');
+
+  // 3) 6-minute (360s) video with 60 dense beats splits into 4 chronological chunks covering 100% of beats
+  const bounds360 = resolveSentenceBounds({
+    targetLength: 'Original',
+    sourceDurationSec: 360
+  });
+  const beats360 = Array.from({ length: 60 }, (_, i) => ({
+    relStartSec: (i * 6) % 90,
+    relEndSec: ((i * 6) % 90) + 6,
+    absStartSec: i * 6,
+    absEndSec: (i + 1) * 6,
+    visualAction: `Scene action at ${i * 6}s`,
+    dialogueOrSound: `Character speaks important reveal #${i + 1}`,
+    importance: 'high' as const,
+    agentNumber: Math.floor(i / 15) + 1
+  }));
+  const chunks = planStage4ScriptChunks({
+    sourceDurationSec: 360,
+    targetDurationSec: bounds360.targetDurationSec,
+    minSentences: bounds360.minSentences,
+    maxSentences: bounds360.maxSentences,
+    beats: beats360
+  });
+  assert.equal(chunks.length, 4, `Expected 4 focused chunks for 360s video, got ${chunks.length}`);
+  assert.equal(chunks[0].startSec, 0);
+  assert.equal(chunks[chunks.length - 1].endSec, 360);
+  assert.equal(
+    chunks.reduce((sum, c) => sum + c.beats.length, 0),
+    60,
+    'Every observed beat must be assigned to a chunk'
+  );
+  const sumMin = chunks.reduce((sum, c) => sum + c.minSentences, 0);
+  const sumMax = chunks.reduce((sum, c) => sum + c.maxSentences, 0);
+  assert.equal(sumMin, bounds360.minSentences);
+  assert.equal(sumMax, bounds360.maxSentences);
+
+  // 4) Chunk prompts enforce rolling tail continuity on Chunk 2+ without re-intro
+  const p1 = buildStage4ChunkScriptwriterPrompt({
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    targetLength: 'Original',
+    targetLanguage: 'Burmese',
+    sourceDurationSec: 360,
+    masterSummary: 'Full 6-minute thriller plot.',
+    chunk: chunks[0]
+  });
+  assert.ok(p1.includes('CHUNK 1/4'));
+  assert.ok(!p1.includes('PREVIOUS CHUNK ENDING LINES'));
+
+  const p2 = buildStage4ChunkScriptwriterPrompt({
+    category: 'Movie / Series',
+    narrationTone: 'Dramatic',
+    scriptStyle: 'Storytelling',
+    targetLength: 'Original',
+    targetLanguage: 'Burmese',
+    sourceDurationSec: 360,
+    masterSummary: 'Full 6-minute thriller plot.',
+    chunk: chunks[1],
+    previousChunkTailSentences: ['မင်းသားက အခန်းတံခါးကို ဆွဲဖွင့်လိုက်ပါတယ်။']
+  });
+  assert.ok(p2.includes('CHUNK 2/4'));
+  assert.ok(p2.includes('PREVIOUS CHUNK ENDING LINES'));
+  assert.ok(p2.includes('မင်းသားက အခန်းတံခါးကို ဆွဲဖွင့်လိုက်ပါတယ်။'));
+  assert.ok(p2.includes('ZERO re-intro'));
+
+  // 5) mergeStage4ChunkSentences re-indexes 1..N, clamps refSec inside chunk bounds, and dedups boundary repeats
+  const merged = mergeStage4ChunkSentences(
+    [
+      {
+        chunk: chunks[0],
+        sentences: [
+          { index: 1, text: 'အပိုင်းတစ် စတင်လိုက်ပါတယ်။', refSec: 5, visualHint: 'Intro' },
+          { index: 2, text: 'တံခါးဖွင့်လိုက်ပါတယ်။', refSec: 88, visualHint: 'Door' }
+        ]
+      },
+      {
+        chunk: chunks[1],
+        sentences: [
+          // Duplicate boundary repeat should be removed
+          { index: 1, text: 'တံခါးဖွင့်လိုက်ပါတယ်။', refSec: 91, visualHint: 'Door dup' },
+          // Out-of-bounds refSec (50s < 90s) should clamp to chunk startSec (90s)
+          { index: 2, text: 'အခန်းထဲက လျှို့ဝှက်ချက်ကို တွေ့သွားပါတယ်။', refSec: 50, visualHint: 'Reveal' }
+        ]
+      }
+    ],
+    360
+  );
+  assert.equal(merged.length, 3);
+  assert.deepEqual(
+    merged.map((s) => s.index),
+    [1, 2, 3]
+  );
+  assert.equal(merged[2].refSec, chunks[1].startSec);
+});
+
+test('End-to-end 6-minute (360s) Original worker pipeline runs Chunked Stage 4 sequentially with rolling tail continuity and full middle-scene coverage', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttak-chunked-stage4-e2e-'));
+  const fakeVideo = path.join(tmpDir, 'movie_6min.mp4');
+  fs.writeFileSync(fakeVideo, 'fake-6min-mp4');
+
+  const seenChunkPrompts: string[] = [];
+  const stage5Logs: string[] = [];
+
+  try {
+    const res = await runOriginalRecapWorkers({
+      jobId: 'chunked_stage4_6min_test',
+      videoInput: fakeVideo,
+      category: 'Movie / Series',
+      narrationTone: 'Dramatic',
+      scriptStyle: 'Storytelling',
+      targetLength: 'Original',
+      targetDurationSec: 360,
+      targetLanguage: 'Burmese',
+      voiceConfig: {
+        voiceId: 'my-MM-ThihaNeural',
+        ttsEngine: 'EDGE_TTS'
+      },
+      onStagesProgress: (stages) => {
+        const s5 = stages[4];
+        if (s5?.detail) stage5Logs.push(s5.detail);
+      },
+      adapters: {
+        resolveVideoPath: async () => fakeVideo,
+        resolveOptionalAudioPath: async () => null,
+        probeVideo: async () => ({
+          durationSec: 360,
+          width: 720,
+          height: 1280,
+          fps: 24,
+          hasAudio: true
+        }),
+        extractVideoWindow: async (_src, _w, dest) => {
+          fs.writeFileSync(dest, 'win');
+          return dest;
+        },
+        detectShotCuts: async () => [0, 15, 30, 45, 60, 75, 90],
+        generateJsonWithVideo: async (prompt) => {
+          if (prompt.includes('Scene Observer')) {
+            // Return 15 dense 6s dialogue-rich beats per 90s window (60 beats total)
+            return JSON.stringify({
+              summary: 'Dense dialogue window.',
+              beats: Array.from({ length: 15 }, (_, i) => ({
+                relStartSec: i * 6,
+                relEndSec: (i + 1) * 6,
+                visualAction: `Action shot #${i + 1}`,
+                dialogueOrSound: `Character reveals clue #${i + 1} during conversation`,
+                importance: 'high'
+              }))
+            });
+          }
+          return JSON.stringify({ matches: [] });
+        },
+        generateJsonText: async (prompt) => {
+          if (prompt.includes('Master Story Architect')) {
+            return JSON.stringify({
+              suggestedTitle: '၆ မိနစ် ဇာတ်လမ်းအပြည့်',
+              masterSummary: 'Complete 6-minute thriller with tense middle confrontations.'
+            });
+          }
+          const chunkMatch = prompt.match(/writing CHUNK (\d+)\/(\d+)/);
+          if (chunkMatch) {
+            seenChunkPrompts.push(prompt);
+            const chunkIdx = Number(chunkMatch[1]);
+            const winMatch = prompt.match(/CHUNK WINDOW:\s*([0-9.]+)s to ([0-9.]+)s/);
+            const winStart = winMatch ? Number(winMatch[1]) : (chunkIdx - 1) * 90;
+            const winEnd = winMatch ? Number(winMatch[2]) : chunkIdx * 90;
+            const count = 19; // 4 * 19 = 76 sentences cleanly inside 360s bounds
+            const span = Math.max(1, winEnd - winStart);
+            return JSON.stringify({
+              sentences: Array.from({ length: count }, (_, i) => ({
+                index: i + 1,
+                text: `အပိုင်း ${chunkIdx} စကားပြော ${i + 1} မှာ ဇာတ်ကောင်က အရေးကြီးအချက်ကို ပြောပြလိုက်ပါတယ်။`,
+                refSec: Number((winStart + ((i + 0.5) * span) / count).toFixed(2)),
+                visualHint: `Chunk ${chunkIdx} beat ${i + 1}`
+              }))
+            });
+          }
+          if (prompt.includes('Original Recap Script Editor')) {
+            const curMatch = prompt.match(/CURRENT SENTENCE:\s*\n"([^"]+)"/);
+            return JSON.stringify({
+              text: curMatch ? curMatch[1] : 'ဇာတ်ကောင်က ရှေ့ဆက်လှုပ်ရှားသွားပါတယ်။'
+            });
+          }
+          return JSON.stringify({ matches: [] });
+        },
+        synthesizeSentenceVoiceover: async ({ destWavPath }) => {
+          fs.writeFileSync(destWavPath, 'wav');
+          return { wavPath: destWavPath, durationSec: 4.5 };
+        },
+        applyTempoToAudio: async (_inWav, outWav) => {
+          fs.writeFileSync(outWav, 'wav');
+          return { wavPath: outWav, durationSec: 4.7 };
+        },
+        assembleVoiceoverMaster: async (_clips, outWav) => {
+          fs.writeFileSync(outWav, 'master');
+          return { wavPath: outWav, durationSec: 360 };
+        },
+        renderFinalVideo: async ({ outputVideoPath }) => {
+          fs.writeFileSync(outputVideoPath, 'mp4');
+          return outputVideoPath;
+        }
+      }
+    });
+
+    assert.equal(res.success, true, `Expected 6-minute worker pipeline success, got error: ${res.errors.join('; ')}`);
+    assert.equal(seenChunkPrompts.length, 4, `Expected 4 sequential Stage 4 chunk prompts, got ${seenChunkPrompts.length}`);
+
+    // Verify rolling tail continuity: Chunk 2 gets Chunk 1's last sentence, Chunk 3 gets Chunk 2's, Chunk 4 gets Chunk 3's
+    assert.ok(seenChunkPrompts[1].includes('အပိုင်း 1 စကားပြော 19'), 'Chunk 2 must bridge from Chunk 1 last sentence');
+    assert.ok(seenChunkPrompts[2].includes('အပိုင်း 2 စကားပြော 19'), 'Chunk 3 must bridge from Chunk 2 last sentence');
+    assert.ok(seenChunkPrompts[3].includes('အပိုင်း 3 စကားပြော 19'), 'Chunk 4 must bridge from Chunk 3 last sentence');
+
+    // Verify full beginning-to-end coverage with dense middle coverage (90s..270s)
+    assert.ok(res.sentences.length >= 65, `Expected full 6-minute script (>=65 sentences), got ${res.sentences.length}`);
+    assert.ok(res.sentences[0].refSec < 15, `Opening should start near 0s, got ${res.sentences[0].refSec}s`);
+    assert.ok(
+      res.sentences[res.sentences.length - 1].refSec > 345,
+      `Ending should reach near 360s, got ${res.sentences[res.sentences.length - 1].refSec}s`
+    );
+    const middleCount = res.sentences.filter((s) => s.refSec >= 90 && s.refSec <= 270).length;
+    assert.ok(middleCount >= 30, `Middle 90s-270s must not be skipped (got ${middleCount} sentences)`);
+    assert.ok(
+      stage5Logs.some((log) => log.includes('across 4 focused chunks')),
+      `Expected Stage 5 completion log to report 4 focused chunks, saw: ${stage5Logs.join(' | ')}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveFfmpegRenderSpeedProfile & buildDirectContiguousVideoFilter safely accelerate real FFmpeg renders without errors', async () => {
+  // 1) Multi-core safe thread scaling (caps single_pass at 8, splits parallel_segment cleanly)
+  const sp4 = resolveFfmpegRenderSpeedProfile({ mode: 'single_pass', cpuCount: 4 });
+  assert.equal(sp4.threads, 4);
+  assert.equal(sp4.filterThreads, 4);
+  assert.equal(sp4.preset, 'superfast');
+
+  const sp32 = resolveFfmpegRenderSpeedProfile({ mode: 'single_pass', cpuCount: 32, outputHD: true });
+  assert.equal(sp32.threads, 8, 'Must cap threads at 8 to prevent libx264 OOM on huge hosts');
+  assert.equal(sp32.filterThreads, 4);
+  assert.equal(sp32.maxrate, '7M');
+
+  const seg4 = resolveFfmpegRenderSpeedProfile({ mode: 'parallel_segment', cpuCount: 4 });
+  assert.equal(seg4.threads, 2);
+  assert.equal(seg4.preset, 'ultrafast');
+
+  const seg8 = resolveFfmpegRenderSpeedProfile({ mode: 'parallel_segment', cpuCount: 8 });
+  assert.equal(seg8.threads, 4);
+  assert.equal(seg8.preset, 'ultrafast');
+
+  // 2) Direct contiguous filter skips redundant scale+pad when source matches workDims
+  const sameSizeFilter = buildDirectContiguousVideoFilter({
+    safeFps: 24,
+    targetDurationSec: 120,
+    probeWidth: 720,
+    probeHeight: 1280,
+    workWidth: 720,
+    workHeight: 1280,
+    outputLabel: '[vdirect]'
+  });
+  assert.ok(!sameSizeFilter.includes(',scale='), 'Same-size source must skip redundant scale filter');
+  assert.ok(!sameSizeFilter.includes(',pad='), 'Same-size source must skip redundant pad filter');
+
+  const downscaleFilter = buildDirectContiguousVideoFilter({
+    safeFps: 24,
+    targetDurationSec: 120,
+    probeWidth: 1080,
+    probeHeight: 1920,
+    workWidth: 720,
+    workHeight: 1280,
+    outputLabel: '[vdirect]'
+  });
+  assert.ok(downscaleFilter.includes('scale=720:1280:force_original_aspect_ratio=decrease:flags=fast_bilinear'));
+
+  // 3) Real FFmpeg execution test with optimized flags + direct contiguous filter + blur-pad edit filter
+  const { execFileSync } = await import('node:child_process');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttak-fast-render-'));
+  const srcMp4 = path.join(tmpDir, 'src.mp4');
+  const outMp4 = path.join(tmpDir, 'out.mp4');
+  try {
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=1.5:size=720x1280:rate=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest',
+      srcMp4
+    ]);
+
+    const directFilter = buildDirectContiguousVideoFilter({
+      safeFps: 24,
+      targetDurationSec: 1.5,
+      probeWidth: 720,
+      probeHeight: 1280,
+      workWidth: 720,
+      workHeight: 1280,
+      outputLabel: '[vdirect]'
+    });
+    const editPlan = buildOriginalRecapVideoEditFilters(
+      720,
+      1280,
+      { aspectRatio: '9:16', fitMode: 'pad' },
+      '[vdirect]'
+    );
+    const speed = resolveFfmpegRenderSpeedProfile({
+      mode: 'single_pass',
+      cpuCount: os.cpus().length
+    });
+    const fullFilter = [directFilter, ...editPlan.filterGraphParts].join(';');
+
+    await runFfmpegWithProgress(
+      [
+        '-y',
+        '-threads', String(speed.threads),
+        '-filter_complex_threads', String(speed.filterThreads),
+        '-i', srcMp4,
+        '-filter_complex', fullFilter,
+        '-map', editPlan.outputLabel,
+        '-map', '0:a',
+        '-c:v', 'libx264',
+        '-preset', speed.preset,
+        '-crf', speed.crf,
+        '-maxrate', speed.maxrate,
+        '-bufsize', speed.bufsize,
+        '-pix_fmt', 'yuv420p',
+        '-threads', String(speed.threads),
+        '-c:a', 'aac', '-b:a', '160k',
+        '-movflags', '+faststart',
+        '-shortest',
+        outMp4
+      ],
+      { totalDurationSec: 1.5 }
+    );
+
+    assert.equal(fs.existsSync(outMp4), true);
+    assert.ok(fs.statSync(outMp4).size > 2048, 'Expected valid non-empty fast-rendered MP4');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

@@ -787,6 +787,85 @@ export function resolveSafeWorkingDimensions(
   return { width: w, height: h };
 }
 
+export interface FfmpegRenderSpeedProfile {
+  threads: number;
+  filterThreads: number;
+  preset: 'ultrafast' | 'superfast';
+  crf: string;
+  maxrate: string;
+  bufsize: string;
+}
+
+/**
+ * Computes a memory-safe, multi-core FFmpeg render profile so Single-Pass Render and
+ * resize exports saturate available CPU cores (capped at 8 to avoid libx264 RAM spikes)
+ * while parallel segment workers split cores evenly without fighting each other.
+ */
+export function resolveFfmpegRenderSpeedProfile(params: {
+  mode: 'single_pass' | 'parallel_segment' | 'resize_export';
+  cpuCount?: number;
+  outputHD?: boolean;
+}): FfmpegRenderSpeedProfile {
+  const safeCpus = Math.max(1, Math.floor(Number(params.cpuCount) || 4));
+  if (params.mode === 'parallel_segment') {
+    const threads = Math.max(2, Math.min(4, Math.floor(safeCpus / 2) || 2));
+    return {
+      threads,
+      filterThreads: Math.max(2, Math.min(4, threads)),
+      preset: 'ultrafast',
+      crf: '20',
+      maxrate: params.outputHD ? '8M' : '6M',
+      bufsize: params.outputHD ? '16M' : '12M'
+    };
+  }
+
+  const threads = Math.max(2, Math.min(8, safeCpus));
+  const filterThreads = Math.max(2, Math.min(4, threads));
+  if (params.mode === 'resize_export') {
+    return {
+      threads,
+      filterThreads,
+      preset: 'superfast',
+      crf: '22',
+      maxrate: params.outputHD ? '7M' : '5M',
+      bufsize: params.outputHD ? '14M' : '10M'
+    };
+  }
+
+  // single_pass final render: superfast preserves CABAC + deblocking clarity while running ~2x+ faster than veryfast
+  return {
+    threads,
+    filterThreads,
+    preset: 'superfast',
+    crf: '23',
+    maxrate: params.outputHD ? '7M' : '5M',
+    bufsize: params.outputHD ? '14M' : '10M'
+  };
+}
+
+/**
+ * Builds the linear direct-contiguous FFmpeg video filter chain, skipping redundant
+ * per-frame scale+pad when source dimensions already match safe working dimensions.
+ */
+export function buildDirectContiguousVideoFilter(params: {
+  safeFps: number;
+  targetDurationSec: number;
+  probeWidth: number;
+  probeHeight: number;
+  workWidth: number;
+  workHeight: number;
+  outputLabel: string;
+}): string {
+  const targetDur = Math.max(0.2, Number(params.targetDurationSec) || 0.2).toFixed(3);
+  const needsScale =
+    Math.round(params.probeWidth || 0) !== Math.round(params.workWidth) ||
+    Math.round(params.probeHeight || 0) !== Math.round(params.workHeight);
+  const scalePart = needsScale
+    ? `,scale=${params.workWidth}:${params.workHeight}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${params.workWidth}:${params.workHeight}:(ow-iw)/2:(oh-ih)/2`
+    : '';
+  return `[0:v]tpad=stop_mode=clone:stop_duration=1.5,fps=${params.safeFps},trim=duration=${targetDur},setpts=PTS-STARTPTS${scalePart},format=yuv420p${params.outputLabel}`;
+}
+
 export interface ContiguousTimelineCheck {
   contiguous: boolean;
   startSec: number;
@@ -912,7 +991,7 @@ export function buildOriginalRecapVideoEditFilters(
   if (aspectRatio !== 'original') {
     if (fitMode === 'crop') {
       parts.push(
-        `${curLabel}scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1[vframed]`
+        `${curLabel}scale=${outW}:${outH}:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1[vframed]`
       );
       curLabel = '[vframed]';
     } else {
@@ -920,16 +999,16 @@ export function buildOriginalRecapVideoEditFilters(
       const bgH = Math.max(180, Math.floor(outH / 4 / 2) * 2);
       parts.push(`${curLabel}split=2[vbg_in][vfg_in]`);
       parts.push(
-        `[vbg_in]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=6:2,eq=brightness=-0.08:saturation=0.85,scale=${outW}:${outH}:flags=bilinear[vbg_blur]`
+        `[vbg_in]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=6:2,eq=brightness=-0.08:saturation=0.85,scale=${outW}:${outH}:flags=fast_bilinear[vbg_blur]`
       );
       parts.push(
-        `[vfg_in]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=bilinear[vfg_scaled]`
+        `[vfg_in]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=fast_bilinear[vfg_scaled]`
       );
       parts.push(`[vbg_blur][vfg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1[vframed]`);
       curLabel = '[vframed]';
     }
   } else if (outW !== safeSrcW || outH !== safeSrcH) {
-    parts.push(`${curLabel}scale=${outW}:${outH}:flags=bilinear,setsar=1[vframed]`);
+    parts.push(`${curLabel}scale=${outW}:${outH}:flags=fast_bilinear,setsar=1[vframed]`);
     curLabel = '[vframed]';
   }
 
@@ -1193,19 +1272,20 @@ VIDEO WINDOW CONTEXT:
 
 STRICT RULES:
 1. Log ONLY what visually happens and is audibly heard in THIS clip. Never invent scenes.
-2. Break into chronological beats every 4 to 15 seconds.
-3. Mark intros/logos/static filler/credits as importance="low".
-4. Mark key actions and plot turns as importance="high".
+2. Break into dense chronological beats every 3 to 8 seconds so fast-paced scenes and back-and-forth conversations are NEVER skipped.
+3. DIALOGUE & SUBTITLE CAPTURE (CRITICAL): In "dialogueOrSound", explicitly summarize EVERY important spoken line, question, answer, argument, confession, accusation, phone call, voiceover, or on-screen subtitle/text spoken during that beat (who says what to whom). NEVER write vague "people talking" or "none" when meaningful speech is audible!
+4. Mark intros/logos/static filler/credits as importance="low".
+5. Mark key actions, spoken revelations, emotional confrontations, and plot turns as importance="high".
 
 Return STRICT JSON ONLY:
 {
-  "summary": "3-5 sentence factual summary of this clip",
+  "summary": "3-5 sentence factual summary of this clip including key spoken revelations",
   "beats": [
     {
       "relStartSec": 0.0,
-      "relEndSec": 8.5,
-      "visualAction": "Specific visual description of subject and action",
-      "dialogueOrSound": "Key spoken info or sound (or 'none')",
+      "relEndSec": 6.5,
+      "visualAction": "Specific visual description of subject, expressions, and action",
+      "dialogueOrSound": "Detailed summary of spoken dialogue, on-screen text, or key sound (or 'none' only if silent)",
       "importance": "high"
     }
   ]
@@ -1567,19 +1647,291 @@ Rules:
 1. Follow chronological order from opening to ending across the entire video.
 2. Use only facts supported by the blueprint and visual beats.
 3. Do not invent names, dialogue, motives, locations, or outcomes.
-4. Each sentence must express one clear narration idea with rich visual detail.
+4. Each sentence must express one clear narration idea with rich visual detail AND faithfully incorporate the key spoken dialogue/revelations logged in the beats (do NOT gloss over or skip important conversations).
 5. Each sentence must have a matching visual anchor.
 6. Do not put timestamps inside the text field.
 7. Do not put brackets, scene directions, or technical notes inside text.
 8. Do not repeat the same idea in consecutive sentences.
 ${
   isOriginalMode
-    ? `9. Cover the ENTIRE original ${sourceDur}s video smoothly from the very first scene (near 0.0s) through the final scene (near ${maximumRefSec}s) without dropping opening or ending moments.`
+    ? `9. Cover the ENTIRE original ${sourceDur}s video smoothly from the very first scene (near 0.0s) through the final scene (near ${maximumRefSec}s) without dropping opening, middle dialogue, or ending moments.`
     : '9. Skip intros, logos, credits, black frames, and filler.'
 }
 10. Keep every sentence concise for voiceover (~3.8 to 5.0 seconds spoken; ~52–74 Burmese characters or ~11–16 English words).
 11. STRICT TARGET LENGTH BUDGET: Output between ${params.minSentences} and ${params.maxSentences} sentences TOTAL — NEVER exceed ${params.maxSentences} sentences — so the finished voiceover lands tightly on ${targetDurNote ? targetDurNote.trim() : params.targetLength} while covering the full beginning-to-end story arc.
 12. Return JSON only.`;
+}
+
+export interface Stage4ScriptChunkPlan {
+  chunkIndex: number;
+  totalChunks: number;
+  startSec: number;
+  endSec: number;
+  minSentences: number;
+  maxSentences: number;
+  targetDurationSec: number;
+  beats: AbsoluteSceneBeat[];
+}
+
+/**
+ * Splits long-form recap scriptwriting (~3+ minutes / >= 165s target duration) into focused
+ * chronological ~90-120s story chunks so Gemini writes ~16-24 rich, dialogue-complete sentences
+ * per chunk instead of compressing or dropping middle scenes in a single giant JSON response.
+ * Returns a single-element or empty array when single-pass scriptwriting is more appropriate.
+ */
+export function planStage4ScriptChunks(params: {
+  sourceDurationSec: number;
+  targetDurationSec: number;
+  minSentences: number;
+  maxSentences: number;
+  beats: readonly AbsoluteSceneBeat[];
+  preferredChunkDurationSec?: number;
+}): Stage4ScriptChunkPlan[] {
+  const safeSource = Math.max(1, Number(params.sourceDurationSec) || 1);
+  const safeTarget = Math.max(1, Number(params.targetDurationSec) || safeSource);
+
+  // Keep short/medium videos (under ~2m 45s or < 24 min sentences) on crisp single-pass generation
+  if (
+    safeTarget < 165 ||
+    safeSource < 165 ||
+    params.minSentences < 24 ||
+    !Array.isArray(params.beats) ||
+    params.beats.length < 12
+  ) {
+    return [];
+  }
+
+  const preferredChunkDur = Math.max(60, Math.min(130, params.preferredChunkDurationSec || 95));
+  const chunkCount = Math.max(2, Math.min(12, Math.round(safeSource / preferredChunkDur)));
+  const spanPerChunk = safeSource / chunkCount;
+
+  const sortedBeats = params.beats
+    .slice()
+    .sort((a, b) => a.absStartSec - b.absStartSec || a.absEndSec - b.absEndSec);
+
+  const buckets: AbsoluteSceneBeat[][] = Array.from({ length: chunkCount }, () => []);
+  for (const beat of sortedBeats) {
+    const midSec = (beat.absStartSec + beat.absEndSec) / 2;
+    const idx = Math.max(0, Math.min(chunkCount - 1, Math.floor(midSec / spanPerChunk)));
+    buckets[idx].push(beat);
+  }
+
+  // Ensure no chunk has an empty beat list by borrowing nearest boundary beats if a quiet span occurs
+  for (let i = 0; i < chunkCount; i++) {
+    if (buckets[i].length === 0) {
+      const chunkStart = i * spanPerChunk;
+      const chunkEnd = i === chunkCount - 1 ? safeSource : (i + 1) * spanPerChunk;
+      const overlapping = sortedBeats.filter(
+        (b) => b.absEndSec >= chunkStart - 3 && b.absStartSec <= chunkEnd + 3
+      );
+      if (overlapping.length > 0) {
+        buckets[i].push(...overlapping);
+      } else {
+        // Nearest single beat by distance to chunk center
+        const center = (chunkStart + chunkEnd) / 2;
+        const nearest = sortedBeats
+          .slice()
+          .sort(
+            (a, b) =>
+              Math.abs((a.absStartSec + a.absEndSec) / 2 - center) -
+              Math.abs((b.absStartSec + b.absEndSec) / 2 - center)
+          )[0];
+        if (nearest) buckets[i].push(nearest);
+      }
+    }
+  }
+
+  // Allocate exact proportional sentence budgets summing cleanly to [minSentences, maxSentences]
+  const rawMinShares: number[] = [];
+  const rawMaxShares: number[] = [];
+  const beatWeightSum = buckets.reduce((sum, b) => sum + Math.max(1, b.length), 0);
+
+  let allocatedMin = 0;
+  let allocatedMax = 0;
+  for (let i = 0; i < chunkCount; i++) {
+    // Blend 65% time-proportion + 35% beat-density so dialogue-dense chunks get extra sentences
+    const timeWeight = 1 / chunkCount;
+    const beatWeight = Math.max(1, buckets[i].length) / Math.max(1, beatWeightSum);
+    const weight = 0.65 * timeWeight + 0.35 * beatWeight;
+    const isLast = i === chunkCount - 1;
+    const chunkMin = isLast
+      ? Math.max(4, params.minSentences - allocatedMin)
+      : Math.max(4, Math.round(params.minSentences * weight));
+    const chunkMax = isLast
+      ? Math.max(chunkMin + 2, params.maxSentences - allocatedMax)
+      : Math.max(chunkMin + 2, Math.round(params.maxSentences * weight));
+    rawMinShares.push(chunkMin);
+    rawMaxShares.push(chunkMax);
+    allocatedMin += chunkMin;
+    allocatedMax += chunkMax;
+  }
+
+  return buckets.map((beats, i) => {
+    const startSec = Number((i * spanPerChunk).toFixed(2));
+    const endSec = Number((i === chunkCount - 1 ? safeSource : (i + 1) * spanPerChunk).toFixed(2));
+    const chunkTargetDur = Number(
+      ((safeTarget / Math.max(1, params.minSentences)) * rawMinShares[i]).toFixed(1)
+    );
+    return {
+      chunkIndex: i + 1,
+      totalChunks: chunkCount,
+      startSec,
+      endSec,
+      minSentences: rawMinShares[i],
+      maxSentences: rawMaxShares[i],
+      targetDurationSec: Math.max(10, chunkTargetDur),
+      beats
+    };
+  });
+}
+
+/**
+ * Builds a focused chunk-level Stage 4 Scriptwriter prompt for one ~90-120s window of a long video.
+ * Receives the global Master Story Blueprint, the exact beats & dialogue inside [startSec, endSec],
+ * and the exact last 3 spoken sentences from the previous chunk so narration flows seamlessly with
+ * zero dropped scenes or re-introductions.
+ */
+export function buildStage4ChunkScriptwriterPrompt(params: {
+  category: OriginalRecapCategory;
+  customCategory?: string;
+  narrationTone: NarrationTone;
+  scriptStyle: ScriptStyle;
+  targetLength: TargetLength;
+  targetLanguage: string;
+  sourceDurationSec: number;
+  masterSummary: string;
+  chunk: Stage4ScriptChunkPlan;
+  previousChunkTailSentences?: string[];
+  seriesContinuity?: SeriesContinuityContext;
+}): string {
+  const { chunk } = params;
+  const categoryPrompt = getCategoryPrompt(params.category, params.customCategory);
+  const tonePrompt = getNarrationTonePrompt(params.narrationTone);
+  const stylePrompt = getScriptStylePrompt(params.scriptStyle);
+  const spokenScriptRules = buildStage3SpokenScriptRules(params.targetLanguage);
+  const continuityBlock =
+    chunk.chunkIndex === 1
+      ? buildSeriesContinuityPromptBlock(params.seriesContinuity, params.targetLanguage, 'scriptwriter')
+      : buildSeriesContinuityPromptBlock(params.seriesContinuity, params.targetLanguage, 'editor');
+
+  const chunkBeatsText = formatObservedBeatLogsText(chunk.beats);
+  const isOriginalMode = isOriginalTargetLength(params.targetLength);
+  const isFirstChunk = chunk.chunkIndex === 1;
+  const isLastChunk = chunk.chunkIndex === chunk.totalChunks;
+
+  const prevTailLines = (params.previousChunkTailSentences || []).slice(-3).filter(Boolean);
+  const tailBridgeBlock =
+    !isFirstChunk && prevTailLines.length > 0
+      ? `\n=== PREVIOUS CHUNK ENDING LINES (CONTINUE DIRECTLY FROM HERE — DO NOT RE-INTRODUCE THE STORY) ===\n${prevTailLines
+          .map((l, idx) => `- ${idx + 1}) ${l}`)
+          .join('\n')}\n==================================================================================\n`
+      : '';
+
+  const positionDirective = isFirstChunk
+    ? `This is CHUNK 1 of ${chunk.totalChunks} (OPENING: ${chunk.startSec.toFixed(1)}s to ${chunk.endSec.toFixed(1)}s). Open cleanly and narrate every scene & spoken dialogue beat up to ${chunk.endSec.toFixed(1)}s — do NOT wrap up or conclude the whole movie yet.`
+    : isLastChunk
+      ? `This is CHUNK ${chunk.chunkIndex} of ${chunk.totalChunks} (FINAL SEGMENT: ${chunk.startSec.toFixed(1)}s to ${chunk.endSec.toFixed(1)}s). Continue seamlessly from the previous chunk's last sentence with ZERO re-intro, cover every scene & dialogue beat through the climax, and deliver a satisfying ending right at ${chunk.endSec.toFixed(1)}s.`
+      : `This is CHUNK ${chunk.chunkIndex} of ${chunk.totalChunks} (MIDDLE SEGMENT: ${chunk.startSec.toFixed(1)}s to ${chunk.endSec.toFixed(1)}s). Continue directly from the previous chunk's last sentence with ZERO re-intro, narrate EVERY visual action and spoken dialogue beat inside ${chunk.startSec.toFixed(1)}s–${chunk.endSec.toFixed(1)}s, and do NOT conclude the movie yet.`;
+
+  return `You are the Lead Recap Scriptwriter Agent writing CHUNK ${chunk.chunkIndex}/${chunk.totalChunks} of a full chronological video recap.
+
+${categoryPrompt}
+
+${tonePrompt}
+
+SCRIPT STYLE (${params.scriptStyle}):
+${stylePrompt}
+
+CHUNK WINDOW: ${chunk.startSec.toFixed(1)}s to ${chunk.endSec.toFixed(1)}s (out of ${params.sourceDurationSec.toFixed(1)}s total video).
+CHUNK BUDGET: Write strictly between ${chunk.minSentences} and ${chunk.maxSentences} spoken sentences in ${params.targetLanguage} (~${Math.round(chunk.targetDurationSec)}s spoken duration).
+${positionDirective}
+${
+  isOriginalMode
+    ? 'ORIGINAL FULL-DURATION MODE (CRITICAL): Cover EVERY single chronological moment and spoken dialogue beat inside this window without skipping conversations or rushing ahead.'
+    : ''
+}
+${continuityBlock}${tailBridgeBlock}
+=== GLOBAL MASTER STORY BLUEPRINT (FOR CHARACTER & PLOT CONTEXT ONLY) ===
+${params.masterSummary}
+
+=== CHRONOLOGICAL VISUAL & DIALOGUE BEATS FOR THIS CHUNK (${chunk.startSec.toFixed(1)}s – ${chunk.endSec.toFixed(1)}s) ===
+${chunkBeatsText}
+
+${spokenScriptRules}
+
+Every sentence MUST include "refSec" strictly inside [${chunk.startSec.toFixed(1)}, ${chunk.endSec.toFixed(1)}] pointing to the exact visual moment in THIS chunk, plus "visualHint".
+
+Return STRICT JSON ONLY:
+{
+  "sentences": [
+    {
+      "index": 1,
+      "text": "Spoken sentence",
+      "refSec": ${Number(Math.min(chunk.endSec, chunk.startSec + 4).toFixed(1))},
+      "visualHint": "Visual action at refSec"
+    }
+  ]
+}
+
+Rules:
+1. Narrate ONLY the scenes and spoken dialogue inside THIS chunk (${chunk.startSec.toFixed(1)}s–${chunk.endSec.toFixed(1)}s) in strict chronological order.
+2. NEVER skip meaningful spoken dialogue/revelations logged in the beats above — weave every key conversation naturally into the narration.
+3. ${
+  isFirstChunk
+    ? 'Do NOT repeat the same idea in consecutive sentences.'
+    : 'Do NOT repeat events already narrated in the PREVIOUS CHUNK ENDING LINES or repeat the same idea in consecutive sentences.'
+}
+4. Keep every sentence concise for voiceover (~3.8 to 5.0 seconds spoken; ~52–74 Burmese characters or ~11–16 English words).
+5. Output strictly between ${chunk.minSentences} and ${chunk.maxSentences} sentences for this chunk.
+6. Zero timestamps, brackets, markdown, or stage directions inside "text".
+7. Return JSON only.`;
+}
+
+/**
+ * Merges ordered chunk sentence arrays from Chunked Stage 4 into one clean chronological
+ * sentence list (1..N), deduplicating accidental identical boundary lines and enforcing
+ * monotonically sensible timestamps across chunks.
+ */
+export function mergeStage4ChunkSentences(
+  chunkOutputs: ReadonlyArray<{
+    chunk: Stage4ScriptChunkPlan;
+    sentences: GeneratedSentenceItem[];
+  }>,
+  sourceDurationSec: number
+): GeneratedSentenceItem[] {
+  const maxRef = Math.max(0.1, Number((sourceDurationSec - 0.1).toFixed(2)));
+  const merged: GeneratedSentenceItem[] = [];
+  let prevNormText = '';
+
+  const sortedChunks = chunkOutputs
+    .slice()
+    .sort((a, b) => a.chunk.chunkIndex - b.chunk.chunkIndex);
+
+  for (const { chunk, sentences } of sortedChunks) {
+    const ordered = sentences.slice().sort((a, b) => a.index - b.index);
+    const minChunkRef = Math.max(0, Math.min(maxRef, chunk.startSec));
+    const maxChunkRef = Math.max(minChunkRef, Math.min(maxRef, chunk.endSec));
+
+    for (const s of ordered) {
+      const cleanText = String(s.text || '').trim();
+      if (!cleanText) continue;
+      const norm = cleanText.replace(/\s+/g, '').toLowerCase();
+      if (norm && norm === prevNormText) continue;
+      prevNormText = norm;
+
+      const clampedRef = Number(
+        Math.max(minChunkRef, Math.min(maxChunkRef, Number(s.refSec) || minChunkRef)).toFixed(2)
+      );
+      merged.push({
+        index: merged.length + 1,
+        text: cleanText,
+        refSec: clampedRef,
+        visualHint: s.visualHint || `Visual scene at ${clampedRef}s`
+      });
+    }
+  }
+
+  return merged;
 }
 
 export function buildStage5SentenceEditorPrompt(params: {
