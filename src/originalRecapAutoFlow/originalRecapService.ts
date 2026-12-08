@@ -1531,7 +1531,7 @@ async function defaultRenderFinalVideo(params: {
     );
     if (audioMix.useOriginalAudio && probe.hasAudio) {
       filterParts.push(
-        `[0:a]apad=pad_dur=1.5,atrim=0:${targetDurStr},asetpts=PTS-STARTPTS[origconcat]`
+        `[0:a]asetpts=PTS-STARTPTS,apad=pad_dur=1.5,atrim=0:${targetDurStr},asetpts=PTS-STARTPTS[origconcat]`
       );
       origAudioLabel = 'origconcat';
     }
@@ -1547,10 +1547,10 @@ async function defaultRenderFinalVideo(params: {
       const segStart = syncPlan.effectiveStartSec.toFixed(3);
       const segEnd = syncPlan.effectiveEndSec.toFixed(3);
       const targetDurStr = voiceItem.voiceDurationSec.toFixed(3);
-      const safePadSec = (syncPlan.tailPadSec + 0.12).toFixed(3);
+      const safePadSec = Math.max(syncPlan.tailPadSec + 1.0, 1.0).toFixed(3);
 
       filterParts.push(
-        `[0:v]trim=start=${segStart}:end=${segEnd},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[v${i}]`
+        `[0:v]setpts=PTS-STARTPTS,trim=start=${segStart}:end=${segEnd},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[v${i}]`
       );
       videoSegLabels.push(`[v${i}]`);
 
@@ -1558,7 +1558,7 @@ async function defaultRenderFinalVideo(params: {
         // Lock original audio segment duration frame-exact to the synced visual & narration clip
         const origAudioTempo = buildAtempoFilterChain(1 / syncPlan.ptsScale);
         filterParts.push(
-          `[0:a]atrim=start=${segStart}:end=${segEnd},asetpts=PTS-STARTPTS,${origAudioTempo},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS[oa${i}]`
+          `[0:a]asetpts=PTS-STARTPTS,atrim=start=${segStart}:end=${segEnd},asetpts=PTS-STARTPTS,${origAudioTempo},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS[oa${i}]`
         );
         origAudioSegLabels.push(`[oa${i}]`);
       }
@@ -2370,6 +2370,7 @@ Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFix
         }
 
         const batchUsedAbsRanges: TimeRange[] = [];
+        let lastAcceptedAbsStartSec: number | undefined;
         for (const s of batch) {
           const reqDur = requiredDurMap.get(s.index) || 4.5;
           const candidate = aiMatches.find((m) => Number(m?.sentenceIndex) === s.index);
@@ -2381,6 +2382,8 @@ Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFix
               relEndSec: Number(candidate.relEndSec),
               reason: candidate.reason,
               requiredDurationSec: reqDur,
+              refSec: s.refSec,
+              minChronologicalAbsStartSec: lastAcceptedAbsStartSec,
               windowStartSec: w.startSec,
               clipDurationSec: w.clipDurationSec,
               alreadyUsedAbsRanges,
@@ -2399,6 +2402,7 @@ Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFix
                 startSec: validation.match.absStartSec,
                 endSec: validation.match.absEndSec
               });
+              lastAcceptedAbsStartSec = validation.match.absStartSec;
               matchBySentenceIndex.set(s.index, validation.match);
               continue;
             }

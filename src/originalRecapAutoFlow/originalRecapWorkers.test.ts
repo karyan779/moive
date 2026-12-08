@@ -70,7 +70,8 @@ import {
   buildDirectContiguousVideoFilter,
   resolveOriginalRecapVoiceSpec,
   sanitizeTextForTtsRetry,
-  extractBase64AudioFromGeminiResponse
+  extractBase64AudioFromGeminiResponse,
+  validateSceneMatchCandidate
 } from './promptsAndRules';
 import {
   ORIGINAL_RECAP_WORK_DIR,
@@ -3724,6 +3725,161 @@ test('resolveFfmpegRenderSpeedProfile & buildDirectContiguousVideoFilter safely 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Pro Director A/V sync locks Original timeline to refSec without drift, enforces exact slot pad/trim, resets non-zero video PTS, and blocks out-of-order Scene Match', () => {
+  // 1) Uneven 6-minute (360s) movie: sparse 0:00-1:30 action, dense 1:30-3:00 dialogue, medium 3:00-6:00 ending
+  const refSecs: number[] = [
+    // Sparse opening (0:00 - 1:30)
+    8, 35, 68,
+    // Dense middle dialogue cluster (1:30 - 3:00)
+    91, 96, 101, 106, 111, 116, 121, 126, 131, 136, 141, 146, 151, 156, 161, 166, 171, 176,
+    // Medium closing (3:00 - 6:00)
+    195, 212, 230, 248, 266, 284, 302, 320, 336, 350
+  ];
+  const sentences = refSecs.map((refSec, idx) => ({
+    index: idx + 1,
+    text: `ဇာတ်ဝင်ခန်းအမှတ် ${idx + 1} ဖြစ်ပါတယ်။`,
+    refSec,
+    visualHint: `Scene at ${refSec}s`
+  }));
+  // Each spoken sentence is ~4.5s naturally (total raw ~139.5s across a 360s movie)
+  const rawVoiceDurationsSec = refSecs.map(() => 4.5);
+
+  const plan = buildOriginalFullDurationPlan({
+    sentences,
+    rawVoiceDurationsSec,
+    sourceDurationSec: 360.0
+  });
+
+  assert.equal(plan.slots.length, sentences.length);
+  assert.ok(
+    Math.abs(plan.totalSlotDurationSec - 360.0) <= 0.01,
+    `Expected exact 360.0s total slot duration, got ${plan.totalSlotDurationSec}s`
+  );
+  assert.equal(plan.slots[0].visualStartSec, 0);
+  assert.ok(
+    Math.abs(plan.slots[plan.slots.length - 1].visualEndSec - 360.0) <= 0.01,
+    `Last slot must reach exact 360.0s, got ${plan.slots[plan.slots.length - 1].visualEndSec}s`
+  );
+
+  // Verify contiguous slots with zero gaps/overlaps and tight refSec locking across the entire 6-minute movie
+  for (let i = 0; i < plan.slots.length; i++) {
+    const slot = plan.slots[i];
+    if (i > 0) {
+      const prev = plan.slots[i - 1];
+      assert.ok(
+        Math.abs(slot.visualStartSec - prev.visualEndSec) <= 0.002,
+        `Slot #${i + 1} must be contiguous with slot #${i}: prevEnd=${prev.visualEndSec}, start=${slot.visualStartSec}`
+      );
+    }
+    assert.ok(slot.voiceStartSec >= slot.visualStartSec - 0.002);
+    assert.ok(slot.voiceEndSec <= slot.visualEndSec + 0.002);
+    const refSec = refSecs[i];
+    const voiceMid = (slot.voiceStartSec + slot.voiceEndSec) / 2;
+    assert.ok(
+      Math.abs(voiceMid - refSec) <= 6.0,
+      `Sentence #${i + 1} (refSec=${refSec}s) drifted off scene! voice=${slot.voiceStartSec}..${slot.voiceEndSec}s (mid=${voiceMid.toFixed(1)}s)`
+    );
+  }
+
+  // Spot check the 1:31 transition (index 3, refSec=91s) — old naive algorithm drifted this to ~0:20!
+  const burstStartSlot = plan.slots[3];
+  assert.ok(
+    burstStartSlot.voiceStartSec >= 85 && burstStartSlot.voiceStartSec <= 94,
+    `Expected 1:31 (91s) dialogue burst to start right around 85-94s, got ${burstStartSlot.voiceStartSec}s`
+  );
+
+  // Spot check the 5:50 climax (last sentence, refSec=350s)
+  const finalSlot = plan.slots[plan.slots.length - 1];
+  assert.ok(
+    finalSlot.voiceStartSec >= 344 && finalSlot.voiceStartSec <= 354,
+    `Expected 5:50 (350s) climax to speak near 344-354s, got ${finalSlot.voiceStartSec}s`
+  );
+
+  // 2) buildOriginalClipTimingFilter MUST ALWAYS emit sample-exact apad=whole_dur + atrim=0 even when tempo=1 & zero silence
+  const exactFilter = buildOriginalClipTimingFilter({
+    sentenceIndex: 1,
+    visualStartSec: 0,
+    visualEndSec: 5.0,
+    slotDurationSec: 5.0,
+    voiceStartSec: 0,
+    voiceEndSec: 5.0,
+    spokenDurationSec: 5.0,
+    rawVoiceDurationSec: 5.0,
+    tempoRatio: 1.0,
+    preSilenceSec: 0,
+    postSilenceSec: 0
+  });
+  assert.ok(exactFilter, 'Must never return null so every concatenated WAV clip is sample-exact');
+  assert.ok(exactFilter.includes('apad=whole_dur=5.000'), `Expected apad=whole_dur=5.000, got ${exactFilter}`);
+  assert.ok(exactFilter.includes('atrim=0:5.000'), `Expected atrim=0:5.000, got ${exactFilter}`);
+  assert.ok(exactFilter.includes('asetpts=PTS-STARTPTS'), `Expected asetpts=PTS-STARTPTS, got ${exactFilter}`);
+
+  // 3) buildDirectContiguousVideoFilter MUST reset non-zero video PTS BEFORE tpad and fps
+  const directVf = buildDirectContiguousVideoFilter({
+    safeFps: 24,
+    targetDurationSec: 360,
+    probeWidth: 720,
+    probeHeight: 1280,
+    workWidth: 720,
+    workHeight: 1280,
+    outputLabel: '[vdirect]'
+  });
+  assert.ok(
+    directVf.startsWith('[0:v]setpts=PTS-STARTPTS,tpad='),
+    `Direct contiguous filter must reset PTS before tpad/fps to prevent non-zero start_time shift: ${directVf}`
+  );
+
+  // 4) validateSceneMatchCandidate rejects backwards jumps and wildly off-anchor AI scene matches
+  const clipDurationSec = 180;
+  // Valid chronological match anchored near refSec=60s
+  const validCandidate = validateSceneMatchCandidate({
+    sentenceIndex: 5,
+    relStartSec: 57,
+    relEndSec: 63,
+    windowStartSec: 0,
+    clipDurationSec,
+    alreadyUsedAbsRanges: [],
+    batchUsedAbsRanges: [],
+    lowImportanceAbsRanges: [],
+    requiredDurationSec: 5.0,
+    refSec: 60.0,
+    minChronologicalAbsStartSec: 52.0
+  });
+  assert.equal(validCandidate.valid, true, 'Expected valid chronological anchored match');
+
+  // Backwards jump (earlier than previous accepted scene 52s -> e.g. 30s) must be rejected
+  const backwardsCandidate = validateSceneMatchCandidate({
+    sentenceIndex: 6,
+    relStartSec: 30,
+    relEndSec: 36,
+    windowStartSec: 0,
+    clipDurationSec,
+    alreadyUsedAbsRanges: [],
+    batchUsedAbsRanges: [],
+    lowImportanceAbsRanges: [],
+    requiredDurationSec: 5.0,
+    refSec: 60.0,
+    minChronologicalAbsStartSec: 52.0
+  });
+  assert.equal(backwardsCandidate.valid, false, 'Must reject backwards chronological scene jump');
+
+  // Wildly off-anchor jump (refSec=60s but AI picked 125s -> 65s drift!) must be rejected
+  const driftedCandidate = validateSceneMatchCandidate({
+    sentenceIndex: 7,
+    relStartSec: 125,
+    relEndSec: 131,
+    windowStartSec: 0,
+    clipDurationSec,
+    alreadyUsedAbsRanges: [],
+    batchUsedAbsRanges: [],
+    lowImportanceAbsRanges: [],
+    requiredDurationSec: 5.0,
+    refSec: 60.0,
+    minChronologicalAbsStartSec: 52.0
+  });
+  assert.equal(driftedCandidate.valid, false, 'Must reject wildly off-anchor AI scene match (>18s from refSec)');
 });
 
 

@@ -472,7 +472,7 @@ async function defaultRenderSingleSegment(params: {
   const readWindowSec = (clipSpanSec + 0.6).toFixed(3);
   const clipSpanStr = clipSpanSec.toFixed(3);
   const targetDurStr = Math.max(0.2, params.voiceoverDurationSec).toFixed(3);
-  const safePadSec = (syncPlan.tailPadSec + 0.12).toFixed(3);
+  const safePadSec = Math.max(syncPlan.tailPadSec + 1.0, 1.0).toFixed(3);
   const safeFps = resolveSafeRenderOutputFps(params.probe.fps);
   const workDims = resolveSafeWorkingDimensions(
     params.probe.width,
@@ -480,21 +480,21 @@ async function defaultRenderSingleSegment(params: {
     params.editSettings
   );
 
-  // Fast keyframe input seeking (-ss BEFORE -i) jumps directly to segStartNum in <10ms
-  // instead of software-decoding 5+ minutes of video from 0:00 on every single segment!
+  // Fast accurate input seeking (-accurate_seek -ss BEFORE -i) + leading setpts=PTS-STARTPTS
+  // normalizes any non-zero source start_time or B-frame PTS before trim so segments never drift or drop frames.
   const needsSegScale =
     Math.round(params.probe.width || 0) !== workDims.width ||
     Math.round(params.probe.height || 0) !== workDims.height;
   const segScalePart = needsSegScale
     ? `,scale=${workDims.width}:${workDims.height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${workDims.width}:${workDims.height}:(ow-iw)/2:(oh-ih)/2`
     : '';
-  const vf = `trim=start=0:end=${clipSpanStr},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS${segScalePart},format=yuv420p`;
+  const vf = `setpts=PTS-STARTPTS,trim=start=0:end=${clipSpanStr},setpts=(PTS-STARTPTS)*${syncPlan.ptsScale.toFixed(4)},tpad=stop_mode=clone:stop_duration=${safePadSec},fps=${safeFps},trim=duration=${targetDurStr},setpts=PTS-STARTPTS${segScalePart},format=yuv420p`;
 
   const preserveOrigAudio = Boolean(params.includeOriginalAudio && params.probe.hasAudio);
   const audioArgs: string[] = preserveOrigAudio
     ? [
         '-af',
-        `atrim=start=0:end=${clipSpanStr},asetpts=PTS-STARTPTS,${buildAtempoFilterChain(1 / syncPlan.ptsScale)},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS`,
+        `asetpts=PTS-STARTPTS,atrim=start=0:end=${clipSpanStr},asetpts=PTS-STARTPTS,${buildAtempoFilterChain(1 / syncPlan.ptsScale)},apad=pad_dur=${safePadSec},atrim=0:${targetDurStr},asetpts=PTS-STARTPTS`,
         '-c:a',
         'aac',
         '-ar',
@@ -519,7 +519,7 @@ async function defaultRenderSingleSegment(params: {
     String(segSpeed.filterThreads)
   ];
   if (segStartNum > 0.01) {
-    inputArgs.push('-ss', segStartNum.toFixed(3));
+    inputArgs.push('-accurate_seek', '-ss', segStartNum.toFixed(3));
   }
   inputArgs.push('-i', params.sourcePath, '-t', readWindowSec);
 
@@ -538,6 +538,8 @@ async function defaultRenderSingleSegment(params: {
       segSpeed.crf,
       '-pix_fmt',
       'yuv420p',
+      '-video_track_timescale',
+      '90000',
       '-threads',
       String(segSpeed.threads),
       '-max_muxing_queue_size',
@@ -803,7 +805,7 @@ async function defaultConcatSegmentsAndFinalize(params: {
       finalVideoLabel = '[vdirect]';
       if (params.audioMix.useOriginalAudio && params.probe.hasAudio) {
         filterParts.push(
-          `[0:a]apad=pad_dur=1.5,atrim=0:${targetDur},asetpts=PTS-STARTPTS[oadirect]`
+          `[0:a]asetpts=PTS-STARTPTS,apad=pad_dur=1.5,atrim=0:${targetDur},asetpts=PTS-STARTPTS[oadirect]`
         );
         origAudioInputLabel = 'oadirect';
       }
@@ -2017,6 +2019,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
               );
             }
 
+            let lastAcceptedAbsStartSec: number | undefined;
             for (const s of batch) {
               const reqDur = requiredDurMap.get(s.index) || 4.5;
               let candidate = aiMatches.find((m) => Number(m.sentenceIndex) === s.index);
@@ -2032,6 +2035,8 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
                     relEndSec: Number(candidate.relEndSec),
                     reason: candidate.reason,
                     requiredDurationSec: reqDur,
+                    refSec: s.refSec,
+                    minChronologicalAbsStartSec: lastAcceptedAbsStartSec,
                     windowStartSec: wc.window.startSec,
                     clipDurationSec: wc.window.clipDurationSec,
                     alreadyUsedAbsRanges,
@@ -2051,6 +2056,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
                       startSec: validation.match.absStartSec,
                       endSec: validation.match.absEndSec
                     });
+                    lastAcceptedAbsStartSec = validation.match.absStartSec;
                     accepted = validation.match;
                     break;
                   }

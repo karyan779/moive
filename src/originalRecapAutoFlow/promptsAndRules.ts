@@ -863,7 +863,7 @@ export function buildDirectContiguousVideoFilter(params: {
   const scalePart = needsScale
     ? `,scale=${params.workWidth}:${params.workHeight}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${params.workWidth}:${params.workHeight}:(ow-iw)/2:(oh-ih)/2`
     : '';
-  return `[0:v]tpad=stop_mode=clone:stop_duration=1.5,fps=${params.safeFps},trim=duration=${targetDur},setpts=PTS-STARTPTS${scalePart},format=yuv420p${params.outputLabel}`;
+  return `[0:v]setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=1.5,fps=${params.safeFps},trim=duration=${targetDur},setpts=PTS-STARTPTS${scalePart},format=yuv420p${params.outputLabel}`;
 }
 
 export interface ContiguousTimelineCheck {
@@ -2050,6 +2050,7 @@ RULES:
 5. Skip logos, credits, black frames, static filler, and unrelated shots.
 6. Prefer shot boundaries when possible.
 7. Keep timestamps inside the video window.
+8. Anchor each sentence closely around its Reference Time (refSec, ideally within ±8s) and strictly preserve chronological order across sentences (Sentence N+1 MUST NOT start earlier than Sentence N).
 
 Return STRICT JSON ONLY:
 {
@@ -2341,6 +2342,71 @@ export interface OriginalFullDurationPlan {
  * - When raw TTS narration exceeds `sourceDurationSec`, applies a smooth uniform `atempo` factor
  *   so narration lands cleanly inside the exact original video duration.
  */
+/**
+ * Computes monotonic visual anchor timestamps and midpoint slot boundaries `[0, sourceDurationSec]`
+ * directly from each sentence's `refSec` so narration stays locked to the exact on-screen moment
+ * instead of drifting 20-60 seconds early/late across sparse vs dialogue-dense movie sections.
+ */
+function computeRefSecAnchorPartition(
+  sentences: ReadonlyArray<GeneratedSentenceItem>,
+  safeSource: number
+): { anchors: number[]; boundaries: number[]; hasMeaningfulRefs: boolean } {
+  const count = sentences.length;
+  if (count <= 0) {
+    return { anchors: [], boundaries: [0, safeSource], hasMeaningfulRefs: false };
+  }
+  if (count === 1) {
+    const r = Number(sentences[0]?.refSec);
+    const anchor = Number.isFinite(r) ? Math.max(0, Math.min(safeSource, r)) : safeSource / 2;
+    return { anchors: [anchor], boundaries: [0, safeSource], hasMeaningfulRefs: Number.isFinite(r) };
+  }
+
+  const rawRefs = sentences.map((s, idx) => {
+    const r = Number(s?.refSec);
+    if (Number.isFinite(r) && r >= 0) {
+      return Math.max(0, Math.min(safeSource, r));
+    }
+    return ((idx + 0.5) / count) * safeSource;
+  });
+
+  const minRef = Math.min(...rawRefs);
+  const maxRef = Math.max(...rawRefs);
+  const hasMeaningfulRefs = maxRef - minRef >= Math.max(1, safeSource * 0.12);
+
+  if (!hasMeaningfulRefs) {
+    const step = safeSource / count;
+    const anchors = Array.from({ length: count }, (_, i) => (i + 0.5) * step);
+    const boundaries = Array.from({ length: count + 1 }, (_, i) =>
+      i === count ? safeSource : i * step
+    );
+    return { anchors, boundaries, hasMeaningfulRefs: false };
+  }
+
+  // Enforce strict monotonic non-decreasing anchors with tiny separation floor so zero slots collapse
+  const minSep = Math.min(0.25, safeSource / (count * 4));
+  const anchors = rawRefs.slice();
+  for (let i = 1; i < count; i++) {
+    if (anchors[i] < anchors[i - 1] + minSep) {
+      anchors[i] = Math.min(safeSource, anchors[i - 1] + minSep);
+    }
+  }
+  // Backward pass if right edge saturated at safeSource
+  for (let i = count - 2; i >= 0; i--) {
+    if (anchors[i] > anchors[i + 1] - minSep) {
+      anchors[i] = Math.max(0, anchors[i + 1] - minSep);
+    }
+  }
+
+  const boundaries: number[] = new Array(count + 1);
+  boundaries[0] = 0;
+  boundaries[count] = safeSource;
+  for (let k = 1; k < count; k++) {
+    boundaries[k] = (anchors[k - 1] + anchors[k]) / 2;
+  }
+
+  return { anchors, boundaries, hasMeaningfulRefs: true };
+}
+
 export function buildOriginalFullDurationPlan(params: {
   sentences: GeneratedSentenceItem[];
   rawVoiceDurationsSec: number[];
@@ -2358,6 +2424,7 @@ export function buildOriginalFullDurationPlan(params: {
     };
   }
 
+  const activeSentences = params.sentences.slice(0, count);
   const rawDurs = params.rawVoiceDurationsSec
     .slice(0, count)
     .map((d) => Math.max(0.25, Number.isFinite(d) ? d : 1.0));
@@ -2373,23 +2440,70 @@ export function buildOriginalFullDurationPlan(params: {
   const pacedDurs = rawDurs.map((d) => d / uniformTempoRatio);
   const totalPacedSec = pacedDurs.reduce((s, d) => s + d, 0);
 
-  // Allocate exact slot durations summing precisely to safeSource:
-  // - If totalPacedSec <= safeSource: every slot gets its full spoken duration + proportional share of breathing room.
-  // - If totalPacedSec > safeSource (even at 1.45x): scale slot durations proportionally so sum === safeSource.
-  const rawSlotDurs: number[] = [];
-  if (totalPacedSec <= safeSource) {
-    const spareSec = Math.max(0, safeSource - totalPacedSec);
-    // Distribute spare breathing room evenly with mild weighting by sentence length
-    const weightSum = pacedDurs.reduce((s, d) => s + (0.65 + 0.35 * (d / Math.max(0.1, totalPacedSec / count))), 0);
-    for (let i = 0; i < count; i++) {
-      const weight = 0.65 + 0.35 * (pacedDurs[i] / Math.max(0.1, totalPacedSec / count));
-      const share = spareSec * (weight / Math.max(0.001, weightSum));
-      rawSlotDurs.push(pacedDurs[i] + share);
+  const { anchors, boundaries: baseBounds, hasMeaningfulRefs } = computeRefSecAnchorPartition(
+    activeSentences,
+    safeSource
+  );
+
+  let slotBounds: number[];
+  if (hasMeaningfulRefs) {
+    // Start from exact refSec midpoint boundaries, then allow bounded local slack borrowing (±2.5s)
+    // so dense dialogue bursts borrow nearby breathing room without ever drifting off-scene!
+    slotBounds = baseBounds.slice();
+    const minSlot = Math.min(0.35, safeSource / (count * 2));
+    const maxShift = Math.min(2.5, safeSource * 0.08);
+
+    for (let iter = 0; iter < 8; iter++) {
+      let moved = false;
+      for (let k = 1; k < count; k++) {
+        const leftDur = slotBounds[k] - slotBounds[k - 1];
+        const rightDur = slotBounds[k + 1] - slotBounds[k];
+        const leftNeed = pacedDurs[k - 1] - leftDur;
+        const rightNeed = pacedDurs[k] - rightDur;
+
+        if (leftNeed > 0.02 && rightNeed < -0.02) {
+          const maxRight = Math.min(baseBounds[k] + maxShift, slotBounds[k + 1] - minSlot);
+          const delta = Math.min(leftNeed, -rightNeed * 0.65, 0.75, Math.max(0, maxRight - slotBounds[k]));
+          if (delta > 0.005) {
+            slotBounds[k] += delta;
+            moved = true;
+          }
+        } else if (rightNeed > 0.02 && leftNeed < -0.02) {
+          const minLeft = Math.max(baseBounds[k] - maxShift, slotBounds[k - 1] + minSlot);
+          const delta = Math.min(rightNeed, -leftNeed * 0.65, 0.75, Math.max(0, slotBounds[k] - minLeft));
+          if (delta > 0.005) {
+            slotBounds[k] -= delta;
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
     }
   } else {
-    const scale = safeSource / totalPacedSec;
+    // Fallback when sentences have no refSec timestamps: distribute spare room proportionally
+    const rawSlotDurs: number[] = [];
+    if (totalPacedSec <= safeSource) {
+      const spareSec = Math.max(0, safeSource - totalPacedSec);
+      const weightSum = pacedDurs.reduce(
+        (s, d) => s + (0.65 + 0.35 * (d / Math.max(0.1, totalPacedSec / count))),
+        0
+      );
+      for (let i = 0; i < count; i++) {
+        const weight = 0.65 + 0.35 * (pacedDurs[i] / Math.max(0.1, totalPacedSec / count));
+        const share = spareSec * (weight / Math.max(0.001, weightSum));
+        rawSlotDurs.push(pacedDurs[i] + share);
+      }
+    } else {
+      const scale = safeSource / totalPacedSec;
+      for (let i = 0; i < count; i++) {
+        rawSlotDurs.push(Math.max(0.2, pacedDurs[i] * scale));
+      }
+    }
+    slotBounds = [0];
+    let acc = 0;
     for (let i = 0; i < count; i++) {
-      rawSlotDurs.push(Math.max(0.2, pacedDurs[i] * scale));
+      acc += rawSlotDurs[i];
+      slotBounds.push(i === count - 1 ? safeSource : Math.min(safeSource, acc));
     }
   }
 
@@ -2398,12 +2512,17 @@ export function buildOriginalFullDurationPlan(params: {
   let cursorSec = 0;
 
   for (let i = 0; i < count; i++) {
-    const sentence = params.sentences[i];
+    const sentence = activeSentences[i];
     const isLast = i === count - 1;
     const visualStartSec = Number(cursorSec.toFixed(3));
     const visualEndSec = isLast
       ? safeSource
-      : Number(Math.min(safeSource - 0.1 * (count - 1 - i), cursorSec + rawSlotDurs[i]).toFixed(3));
+      : Number(
+          Math.max(
+            visualStartSec + 0.1,
+            Math.min(safeSource - 0.1 * (count - 1 - i), slotBounds[i + 1])
+          ).toFixed(3)
+        );
     const slotDurationSec = Number(Math.max(0.1, visualEndSec - visualStartSec).toFixed(3));
     cursorSec = visualEndSec;
 
@@ -2418,10 +2537,25 @@ export function buildOriginalFullDurationPlan(params: {
     }
 
     const gapSec = Math.max(0, Number((slotDurationSec - spokenDurationSec).toFixed(3)));
-    // Subtle natural lead-in pause (crisper on first sentence so narration starts right away)
-    const maxLeadIn = i === 0 ? 0.08 : 0.18;
-    const preSilenceSec =
-      gapSec >= 0.04 ? Number(Math.min(maxLeadIn, gapSec * 0.22).toFixed(3)) : 0;
+    let preSilenceSec = 0;
+    if (gapSec >= 0.04) {
+      if (hasMeaningfulRefs) {
+        const anchorRef = anchors[i];
+        if (i === 0 && anchorRef <= 3.5) {
+          // Crisp immediate opening when the first scene starts near 0:00
+          preSilenceSec = Number(Math.min(0.12, gapSec * 0.2).toFixed(3));
+        } else {
+          // Position narration right across the sentence's visual moment (starting ~30% before refSec)
+          const idealVoiceStart = anchorRef - spokenDurationSec * 0.3;
+          const desiredPre = idealVoiceStart - visualStartSec;
+          const minLead = Math.min(0.12, gapSec * 0.15);
+          preSilenceSec = Number(Math.max(minLead, Math.min(gapSec, desiredPre)).toFixed(3));
+        }
+      } else {
+        const maxLeadIn = i === 0 ? 0.08 : 0.18;
+        preSilenceSec = Number(Math.min(maxLeadIn, gapSec * 0.22).toFixed(3));
+      }
+    }
     const postSilenceSec = Number(Math.max(0, gapSec - preSilenceSec).toFixed(3));
 
     const voiceStartSec = Number((visualStartSec + preSilenceSec).toFixed(3));
@@ -2459,7 +2593,7 @@ export function buildOriginalFullDurationPlan(params: {
 
 /**
  * Builds the FFmpeg `-af` filter string to pace and/or silence-pad a single voiceover clip
- * to match its exact `OriginalFullDurationSlot` duration without distorting voice pitch/speed.
+ * to match its exact `OriginalFullDurationSlot` duration sample-accurately (zero concat drift).
  */
 export function buildOriginalClipTimingFilter(slot: OriginalFullDurationSlot): string | null {
   const parts: string[] = [];
@@ -2471,18 +2605,15 @@ export function buildOriginalClipTimingFilter(slot: OriginalFullDurationSlot): s
   if (preMs >= 10) {
     parts.push(`adelay=${preMs}:all=1`);
   }
-  const needsPadOrTrim =
-    preMs >= 10 || slot.postSilenceSec >= 0.01 || needsTempo;
-  if (needsPadOrTrim) {
-    const durStr = Math.max(0.1, slot.slotDurationSec).toFixed(3);
-    parts.push(`apad=whole_dur=${durStr}`, `atrim=0:${durStr}`, 'asetpts=PTS-STARTPTS');
-  }
-  return parts.length > 0 ? parts.join(',') : null;
+  // Always pad + trim to exact slotDurationSec so concatenating 70-100 clips has 0.000s cumulative drift
+  const durStr = Math.max(0.1, slot.slotDurationSec).toFixed(3);
+  parts.push(`apad=whole_dur=${durStr}`, `atrim=0:${durStr}`, 'asetpts=PTS-STARTPTS');
+  return parts.join(',');
 }
 
 /**
  * Guarantees every sentence receives a contiguous chronological SceneMatchItem covering
- * `[0, sourceDurationSec]` when `Original (မူရင်းအတိုင်း)` mode is active (zero dropped sentences).
+ * `[0, sourceDurationSec]` anchored to each sentence's `refSec` when `Original (မူရင်းအတိုင်း)` mode is active.
  */
 export function buildOriginalContiguousSceneMatches(
   sentences: GeneratedSentenceItem[],
@@ -2491,17 +2622,17 @@ export function buildOriginalContiguousSceneMatches(
   const ordered = sentences.slice().sort((a, b) => a.index - b.index);
   if (ordered.length === 0) return [];
   const safeSource = Number(Math.max(0.5, sourceDurationSec || 0.5).toFixed(3));
-  const step = safeSource / ordered.length;
+  const { boundaries } = computeRefSecAnchorPartition(ordered, safeSource);
   return ordered.map((s, idx) => {
-    const startSec = Number((idx * step).toFixed(3));
-    const endSec = idx === ordered.length - 1 ? safeSource : Number(((idx + 1) * step).toFixed(3));
+    const startSec = Number(boundaries[idx].toFixed(3));
+    const endSec = idx === ordered.length - 1 ? safeSource : Number(boundaries[idx + 1].toFixed(3));
     return {
       sentenceIndex: s.index,
       relStartSec: startSec,
       relEndSec: endSec,
       absStartSec: startSec,
       absEndSec: endSec,
-      reason: 'Original full-duration 1:1 chronological timeline slot',
+      reason: 'Original full-duration 1:1 refSec-anchored chronological timeline slot',
       needsFallback: false
     };
   });
@@ -2955,6 +3086,8 @@ export function validateSceneMatchCandidate(params: {
   relEndSec: number;
   reason?: string;
   requiredDurationSec?: number;
+  refSec?: number;
+  minChronologicalAbsStartSec?: number;
   windowStartSec: number;
   clipDurationSec: number;
   alreadyUsedAbsRanges: TimeRange[];
@@ -2967,6 +3100,8 @@ export function validateSceneMatchCandidate(params: {
     relEndSec,
     reason,
     requiredDurationSec,
+    refSec,
+    minChronologicalAbsStartSec,
     windowStartSec,
     clipDurationSec,
     alreadyUsedAbsRanges,
@@ -2995,6 +3130,33 @@ export function validateSceneMatchCandidate(params: {
     startSec: Number((windowStartSec + relStartSec).toFixed(3)),
     endSec: Number((windowStartSec + clampedEnd).toFixed(3))
   };
+
+  if (
+    typeof minChronologicalAbsStartSec === 'number' &&
+    Number.isFinite(minChronologicalAbsStartSec) &&
+    absRange.startSec < minChronologicalAbsStartSec - 0.25
+  ) {
+    return {
+      valid: false,
+      reason: `Range [${absRange.startSec}, ${absRange.endSec}] jumps backwards before previous matched scene (${minChronologicalAbsStartSec.toFixed(1)}s)`
+    };
+  }
+
+  if (typeof refSec === 'number' && Number.isFinite(refSec) && clipDurationSec > 25) {
+    const maxAnchorDrift = Math.max(18, (requiredDurationSec || 4.5) * 2.5);
+    const distFromRef =
+      refSec < absRange.startSec
+        ? absRange.startSec - refSec
+        : refSec > absRange.endSec
+          ? refSec - absRange.endSec
+          : 0;
+    if (distFromRef > maxAnchorDrift) {
+      return {
+        valid: false,
+        reason: `Range [${absRange.startSec}, ${absRange.endSec}] is ${distFromRef.toFixed(1)}s away from refSec (${refSec.toFixed(1)}s)`
+      };
+    }
+  }
 
   for (const used of alreadyUsedAbsRanges) {
     if (rangesOverlap(absRange, used)) {
